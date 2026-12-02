@@ -332,6 +332,11 @@ What this means:
   defined on the booked P&L. Whether an executable-dispatch metric joins or
   replaces it is an open decision; it will be pre-registered before it is used
   for any verdict.
+- **Rounding of totals:** the executable totals that
+  `scripts/feasibility_report.py --confirmatory-executable` prints add the
+  unrounded daily values and round the sum once, to the cent. Its booked totals
+  add the ledger rows, which are stored to the cent. A total that rounds each
+  day before adding can differ from the tool's by a cent or more.
 
 Two disclosures the verified-track-record industry has taught us to make
 explicitly (see docs/research-track-records-2026-08.md): these are SIGNAL

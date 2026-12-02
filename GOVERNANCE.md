@@ -99,3 +99,17 @@ family and the thresholds, as a month-end review sees them.
 - The CLOSED DEFECT LOOP: every incident or audit finding must end as a
   detector or regression test for its class; the tracked metric is the
   escape rate (failures noticed by humans before machinery).
+
+## Spain's confirmatory verdict (Amendment 1, clause 5)
+
+**BAR NOT MET.** Climatology vs persistence in Spain, registered 2026-08-01, decided once at the month-end review of 2026-12-01 on its first 90 non-tied shared days since 2026-08-01 (2026-08-03 to 2026-11-19; 107 shared days, 17 tied), as of 2026-11-30T20:19:20.317815+00:00.
+
+On booked P&L: climatology 51 better, 17 tied, 39 worse; p_eff = 0.123053 (p_iid) against 0.05. Pooled capture: climatology 94.7%, persistence 91.7%.
+
+Independently recomputed by the statistical referee on 2026-12-01: CONFIRMED.
+
+**Consequence (pre-registered).** Persistence stays Spain's primary. Climatology can become primary only under a rule pre-registered after 2026-11-11 and decided on days settled after that rule; it will not be promoted by discretion.
+
+**Not pre-registered — decides nothing.** On the daily-reset executable P&L (VERIFY.md section 4) over the same 90 days: climatology 57 better, 0 tied, 33 worse. Totals over those days: booked climatology €26,551.73, persistence €25,550.31; executable climatology €26,551.71, persistence €21,455.14. No claim is made from these figures.
+
+Reproduce: `python scripts/compare_strategies.py --decision-look --as-of 2026-11-30T20:19:20.317815+00:00` and `python scripts/feasibility_report.py --confirmatory-executable --as-of 2026-11-30T20:19:20.317815+00:00`.

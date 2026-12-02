@@ -231,6 +231,40 @@ def test_an_executable_tie_is_counted_as_a_tie(tmp_path, monkeypatch):
     assert r["ties"] == 1 and r["wins"] + r["losses"] == 89
 
 
+def test_totals_round_once_and_booked_totals_add_the_stored_rows(tmp_path, monkeypatch, capsys):
+    """VERIFY.md section 4 states the convention: an executable total adds the
+    unrounded daily values and rounds the sum once; a booked total adds the
+    ledger rows, which are stored to the cent. Hour 20's price is raised by
+    0.004, so an in-order day dispatches 131.1534 while its stored row stays
+    131.15. Each strategy has 45 in-order days and 45 sell-first days (-21.00).
+    Rounded once: 4,956.90. Rounded day by day: 4,956.75. Hour 06's price is
+    raised by 0.02, which a sell-first day from empty never dispatches but which
+    moves its booked P&L, settled from the prices, to 148.17 against the stored
+    148.15. Booked from the stored rows: 12,568.50; re-derived from the prices
+    even with the cent rounding of settlement: 12,569.40."""
+    d = _conf_ledger(tmp_path, monkeypatch, 140)
+    prices = json.loads((d / "prices.json").read_text())
+    for ts in prices:
+        if ts.endswith("T20"):
+            prices[ts] = 90.004
+        elif ts.endswith("T06"):
+            prices[ts] = 100.02
+    (d / "prices.json").write_text(json.dumps(prices))
+    r = fr.confirmatory_executable(AS_OF_LATE)
+    stored = [json.loads(ln) for ln in (d / "ledger.jsonl").read_text().splitlines()]
+    days = set(fr.confirmatory_days(stored, AS_OF_LATE)["days"])
+    assert len(days) == 90
+    for s in (CLIM, PERS):
+        assert r["executable"][s] == pytest.approx(45 * 131.1534 - 45 * 21.0, abs=1e-9)
+        assert r["booked"][s] == pytest.approx(
+            sum(e["pnl_eur"] for e in stored if e["strategy"] == s and e["target"] in days),
+            abs=1e-9)
+    assert fr.main(["--confirmatory-executable", "--as-of", AS_OF_LATE.isoformat()]) == 0
+    out = capsys.readouterr().out
+    assert "executable totals: climatology 4,956.90  persistence 4,956.90" in out
+    assert "booked totals:     climatology 12,568.50  persistence 12,568.50" in out
+
+
 def test_the_cli_requires_as_of_and_refuses_other_markets(tmp_path, monkeypatch, capsys):
     _conf_ledger(tmp_path, monkeypatch, 140)
     for argv in (["--confirmatory-executable"],

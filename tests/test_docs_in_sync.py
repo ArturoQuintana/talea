@@ -896,3 +896,67 @@ def test_policy_carries_amendment_1_as_ratified():
     assert "Amendment 1" in claude and "0.05/12" in claude and "2026-11-11T03:30:00Z" in claude
     prop = _private_text("docs/proposals/comparison-rules-amendment-2026-11.md")
     assert "STATUS: RATIFIED" in prop and "NOT IN FORCE" not in prop
+
+
+_UNMIRRORED = re.compile(r"not mirrored|no mirror|unverified", re.IGNORECASE)
+
+
+def _routine_mirror_keys(routines: Path) -> list[tuple[str, list[str]]]:
+    """(file stem, keys) for every routine mirror: a docs/routines/*.md that
+    records a trigger id. Keys are the trigger id and, for multi-word stems,
+    the stem as words ("winter v2 gate"); a one-word stem ("auditor") is too
+    common to search for."""
+    out = []
+    for p in sorted(routines.glob("*.md")):
+        m = re.search(r"\*\*Trigger ID:\*\*\s*`(trig_\w+)`", p.read_text())
+        if not m:
+            continue
+        keys = [m.group(1).lower()]
+        words = p.stem.replace("-", " ")
+        if " " in words:
+            keys.append(words)
+        out.append((p.stem, keys))
+    return out
+
+
+def _stale_unmirrored_claims(texts: dict[str, str],
+                             mirrors: list[tuple[str, list[str]]]) -> list[str]:
+    """Lines that name a mirrored routine and still call it unmirrored or its
+    prompt unverified."""
+    hits = []
+    for name, text in texts.items():
+        for line in text.splitlines():
+            low = line.lower()
+            if not _UNMIRRORED.search(low):
+                continue
+            for stem, keys in mirrors:
+                if any(k in low for k in keys):
+                    hits.append(f"{name}: {stem}: {line.strip()[:100]}")
+    return hits
+
+
+def test_no_doc_calls_a_mirrored_routine_unmirrored():
+    """Review of the T-37 fix (2026-12-01, Fable): T-37 mirrored the winter v2 gate's
+    prompt, yet INFRA.md's ntfy row still said "the live prompt of the winter v2
+    gate one-shot is not mirrored and may still ask for it" -- the same class
+    as the 2026-11-15 incident, where the mirrors were corrected and the docs
+    describing them were not. Once a routine has a mirror, no enumerating doc
+    may call it unmirrored or its prompt unverified."""
+    routines = private_file("docs/routines")
+    mirrors = _routine_mirror_keys(routines)
+    assert any(stem == "winter-v2-gate" for stem, _ in mirrors)
+    texts = {rel: _private_text(rel)
+             for rel in ("INFRA.md", "docs/schedule.md", "docs/routines/README.md")}
+    assert not _stale_unmirrored_claims(texts, mirrors), _stale_unmirrored_claims(texts, mirrors)
+
+    # the guard must be able to fail the way the real drift did
+    assert _stale_unmirrored_claims(
+        {"INFRA.md": "The live prompt of the winter v2 gate one-shot is not mirrored"
+                     " and may still ask for it (T-37 (a))."}, mirrors)
+    winter_id = dict(mirrors)["winter-v2-gate"][0]
+    assert _stale_unmirrored_claims(
+        {"docs/schedule.md": f"| 2027 | gate | its prompt is unverified | `{winter_id}` |"},
+        mirrors)
+    # a mirrored routine named without the claim passes
+    assert not _stale_unmirrored_claims(
+        {"x": "the winter v2 gate is mirrored in docs/routines/winter-v2-gate.md"}, mirrors)
