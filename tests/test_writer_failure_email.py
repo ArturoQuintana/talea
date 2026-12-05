@@ -26,10 +26,11 @@ What these tests hold:
     and SMTP codes only, never its text and never a traceback: the text can
     carry an address (rounds 2 and 3).
 
-Limits, stated in the workflows and INFRA.md: a pending tick replaced by a
-newer run may be reported as CANCELLED (that job produced no receipt; whether
-today's receipt landed is the newer run's to show); after a cancellation the
-email is best effort; if the notify job fails, delivery is uncertain.
+Limits, stated in the workflows and INFRA.md (measured on hosted Actions,
+2026-12-04): a pending tick replaced by a newer run runs no notify at all (it
+never started and wrote nothing); a tick job cut by its JOB-level bound runs no
+notify either, which is why jp.yml bounds every tick step; after a cancellation
+the email is best effort; if the notify job fails, delivery is uncertain.
 """
 from __future__ import annotations
 
@@ -169,7 +170,12 @@ def test_the_notify_job_runs_after_the_tick_on_failure_or_cancel(name):
 def test_both_writers_carry_the_same_notify_job_and_drill_step():
     ercot, jp = (_jobs(_workflow(n)) for n in sorted(WRITERS))
     assert ercot["notify"] == jp["notify"]
-    assert _steps(ercot["tick"])[0] == _steps(jp["tick"])[0]
+    # The drill step is the same in both, but for its own time bound: jp.yml
+    # bounds every tick step (register D-44); ercot.yml gets its bounds in a
+    # follow-up.
+    def unbounded(step):
+        return [l for l in step if not l.strip().startswith("timeout-minutes:")]
+    assert unbounded(_steps(ercot["tick"])[0]) == unbounded(_steps(jp["tick"])[0])
 
 
 @pytest.mark.parametrize("name", sorted(WRITERS))
@@ -273,14 +279,14 @@ SECRETS = {"ALERT_SMTP_USER": "alerts@example.test", "ALERT_SMTP_PASSWORD": "pw"
            "ALERT_EMAIL_TO": "operator@example.test"}
 
 
-def _run(tmp_path: Path, env: dict[str, str]):
+def _run(tmp_path: Path, env: dict[str, str], workflow: str = "ercot.yml"):
     fake = tmp_path / "fake"
     fake.mkdir(exist_ok=True)
     (fake / "smtplib.py").write_text(FAKE_SMTPLIB)
     log = tmp_path / "smtp.log"
     full = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(fake),
             "FAKE_SMTP_LOG": str(log), **env}
-    done = subprocess.run([sys.executable, "-"], input=_script(_workflow("ercot.yml")), env=full,
+    done = subprocess.run([sys.executable, "-"], input=_script(_workflow(workflow)), env=full,
                           capture_output=True, text=True, timeout=60)
     sent = [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
     return done, sent
@@ -325,14 +331,25 @@ def test_every_fact_reaches_the_email(tmp_path):
         assert fact in body
 
 
-def test_a_cancelled_run_says_cancelled_and_what_that_may_mean(tmp_path):
-    done, sent = _run(tmp_path, {**FACTS, **SECRETS, "STATUS": "cancelled"})
+# The paragraph agreed for a cancelled run (register D-44, 2026-12-04), word for word.
+CANCELLED_WHAT = ("The run was cancelled. If its tick step had started, a receipt it committed "
+                  "may exist only on its runner and be lost with it; a later run can still "
+                  "commit it if it starts before the market's deadline. Read the run's log, and "
+                  "check whether today's receipt reached origin.")
+
+
+@pytest.mark.parametrize("workflow", sorted(WRITERS))
+def test_a_cancelled_run_says_cancelled_and_what_that_may_mean(tmp_path, workflow):
+    """Each writer's own notify script, run as written, emails the agreed
+    paragraph in full."""
+    done, sent = _run(tmp_path, {**FACTS, **SECRETS, "STATUS": "cancelled"}, workflow)
     assert done.returncode == 0, done.stderr
     headers, body = _message(sent)
     assert headers["Subject"] == "talea ercot-tick CANCELLED: run 5 attempt 2"
-    assert "a newer run replaced it, this run produced no receipt" in body
+    assert CANCELLED_WHAT in body, body
+    assert "after it started" not in body  # a hand-cancel of a pending run never started
+    assert "replaced" not in body          # a replaced pending run sends no email at all
     assert "nothing was lost" not in body
-    assert "cancelled after it started" in body
 
 
 def test_a_drill_says_drill_and_that_nothing_was_committed(tmp_path):

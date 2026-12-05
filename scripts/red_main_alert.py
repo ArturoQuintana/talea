@@ -40,7 +40,9 @@ three trigger checks also emails the operator its own list when its run is red
 (C2); red-main's rules for them are those of every run target. And
 `--target provenance` (main's push provenance, team/main_push_provenance.py,
 main-push-provenance.yml): a change to main that did not come through a
-pull-request merge or one of the three writers.
+pull-request merge or one of the three writers. And `--target kicker` (JP's
+kicker, jp-kicker.yml, register D-44): a run that could not read what it
+needed or could not start jp.yml.
 
 A FAILURE A NEWER GREEN RUN HID (register T-38, 2026-11-16): the state is the
 newest decisive run, so a failed run F followed by a green run G before F's
@@ -172,6 +174,14 @@ class Target(NamedTuple):
     subject: str
     label: str
     why: str
+    # Which of the target's completed runs say anything about its state: None
+    # means every run (as for every target but the kicker). A run left out is
+    # neither red nor green: it never opens, never closes, never ends a streak.
+    counts: object = None
+    # True: each run is placed in time by its latest attempt's start
+    # (`run_started_at`), not by when the run was first created, so a re-run
+    # stands where it ran. Only the kicker, whose window is judged on that field.
+    by_attempt: bool = False
 
 
 CI = Target("ci.yml", "CI is red on main", "CI", "on main", "CI on main", "main",
@@ -241,6 +251,56 @@ PROVENANCE = Target(
     "(exit 2): the activity record or the clone could not be read completely, or the "
     "acknowledgements file is malformed. A failed step before the check: the check did not "
     "run. The next successful run closes this issue.")
+_KICKER_MODULE = None
+
+
+class KickerUnreadable(Exception):
+    """scripts/jp_kicker.py, which holds the window, could not be loaded."""
+
+
+def kicker_run_counts(run: dict) -> bool:
+    """For the kicker: a red run always counts; a green run counts only if it
+    started inside JP's window, when the kicker really looked (the same
+    `run_started_at` and the same window the kicker decides on: the window is
+    read from scripts/jp_kicker.py itself). The morning's outside-window runs
+    are green and say nothing, so they never close a kicker issue; a green run
+    whose start cannot be read counts as nothing, never as green. The module is
+    loaded before anything is judged, so a broken one is reported whatever the
+    runs are (KickerUnreadable, which run() handles)."""
+    global _KICKER_MODULE
+    if _KICKER_MODULE is None:
+        import importlib.util
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "jp_kicker", Path(__file__).resolve().parent / "jp_kicker.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            module.in_window            # noqa: B018 — the one name this needs
+        except Exception as exc:  # noqa: BLE001 — any failure to load is reported by run()
+            raise KickerUnreadable(type(exc).__name__) from None
+        _KICKER_MODULE = module
+    if run.get("conclusion") != "success":
+        return True
+    try:
+        return _KICKER_MODULE.in_window(_at(run["run_started_at"]))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
+
+KICKER = Target(
+    "jp-kicker.yml", "JP's kicker is red", "JP kicker", "on main", "JP's kicker", "kicker",
+    "Red means the kicker could not do its job; the run log's OUTCOME line is the authority. "
+    "It could not fetch main or read JP's receipts there, could not read jp.yml's runs, or "
+    "GitHub refused to start jp.yml. That night JP's receipt depends on jp.yml's own schedule, "
+    "which GitHub has started hours late. A correct skip (outside the window, the receipt "
+    "already on main, a jp.yml run already going) is never red. A step that ran past its "
+    "own time bound is red too, with no OUTCOME line in its log when the step was cut off "
+    "(for example by an answer from GitHub that kept trickling past the kicker's deadline). "
+    "A failed step before the check: the check did not run. The "
+    "next successful run that started inside JP's window (15:00-00:50 UTC) closes this "
+    "issue; the morning's outside-window runs neither close nor reopen it. Runs are placed "
+    "in time by their latest attempt's start, so a re-run stands where it ran.",
+    kicker_run_counts, True)
 SCHEDULES = Target(
     "(every scheduled workflow)", "A scheduled workflow has stopped running",
     "scheduled workflows", "", "A scheduled workflow", "schedules",
@@ -249,7 +309,7 @@ SCHEDULES = Target(
     "unwatched. The issue lists each stopped workflow and why.")
 TARGETS = {"ci": CI, "mirror-verify": MIRROR_VERIFY, "liveness": LIVENESS, "freshness": FRESHNESS,
            "push-times": PUSH_TIMES, "schedules": SCHEDULES, "write-gap": WRITE_GAP,
-           "stamp-margin": STAMP_MARGIN, "provenance": PROVENANCE}
+           "stamp-margin": STAMP_MARGIN, "provenance": PROVENANCE, "kicker": KICKER}
 
 TITLE = CI.title
 DRILL_TITLE = "[DRILL] CI is red on main — delivery test"
@@ -1002,7 +1062,22 @@ def run(gh: GitHub, env: dict, *, event: str, drill: bool = False,
                                 enough=lambda rs: enough_history(rs, since))
     except HistoryCut as exc:
         runs, cut = exc.runs, exc.what
+    unreadable = None
+    if target.by_attempt:
+        runs, trigger = reconcile_attempt(runs, trigger)
+        runs, trigger = by_attempt(runs), (by_attempt([trigger])[0] if trigger else None)
     runs = with_trigger(runs, trigger)
+    if target.counts is not None:
+        try:
+            runs = [r for r in runs if target.counts(r)]
+        except KickerUnreadable as exc:
+            # The window cannot be read, so no green run can be judged: only red
+            # runs count (the issue opens or stays open, never closes), and this
+            # run of red-main fails, which its own heartbeat reports.
+            unreadable = str(exc)
+            print(f"[red-main] {target.label}: scripts/jp_kicker.py could not be loaded "
+                  f"({unreadable}); green runs count as nothing, red runs still count")
+            runs = [r for r in runs if r.get("conclusion") != "success"]
     state = main_state(runs)
     known = True                       # whether the target's open issue could be known
     try:
@@ -1037,7 +1112,47 @@ def run(gh: GitHub, env: dict, *, event: str, drill: bool = False,
     except Exception as exc:  # noqa: BLE001
         print(f"[red-main] the history fault could not be handled ({type(exc).__name__})")
         fault_ok = False
-    return 0 if ok and fault_ok and known else 1
+    return 0 if ok and fault_ok and known and unreadable is None else 1
+
+
+def reconcile_attempt(runs: list[dict], trigger: dict | None) -> tuple[list[dict], dict | None]:
+    """For a target placed by attempt (the kicker): the event that started
+    this job and a listed row of the SAME run are one run at two attempts,
+    and only the newer one may count. The event wins when its `run_attempt`
+    is newer or equal (it is GitHub's word as that attempt completed), and
+    replaces the row; the listed row wins when its attempt is newer, and the
+    event is dropped. An attempt that is not a whole number counts as unknown,
+    and then the event wins. A trigger matching no listed row is returned as
+    it was, for with_trigger to add."""
+    if not trigger:
+        return runs, trigger
+    same = [r for r in runs if (trigger.get("id") is not None and r.get("id") == trigger.get("id"))
+            or r.get("html_url") == trigger.get("html_url")]
+    if not same:
+        return runs, trigger
+
+    def attempt(r: dict) -> int | None:
+        a = r.get("run_attempt")
+        return a if type(a) is int else None
+    newest_listed = max((attempt(r) for r in same if attempt(r) is not None), default=None)
+    if newest_listed is not None and attempt(trigger) is not None and newest_listed > attempt(trigger):
+        return runs, None
+    return [r for r in runs if not any(r is x for x in same)] + [dict(same[0], **trigger)], None
+
+
+def by_attempt(runs: list[dict]) -> list[dict]:
+    """The runs placed in time by their latest attempt's start: `created_at`
+    becomes `run_started_at` (when there is one), and the list is newest first
+    by it. Every later step (the state, the streaks, the dates in the emails)
+    then reads the attempt's time."""
+    def when(r: dict) -> str:
+        try:
+            _at(r["run_started_at"])
+            return r["run_started_at"]
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return r.get("created_at")       # no readable attempt start: where it was created
+    moved = [dict(r, created_at=when(r)) for r in runs]
+    return sorted(moved, key=lambda r: _at(r["created_at"]), reverse=True)
 
 
 def _ordinary(gh: GitHub, env: dict, runs: list[dict], state: dict, issue: dict | None,
@@ -1236,7 +1351,11 @@ def triggering_run(env: dict, target: Target, watch_repo: str | None) -> dict | 
     same_repo = (wr.get("repository") or {}).get("full_name") == (watch_repo or env.get("GITHUB_REPOSITORY"))
     if not same_repo or not str(wr.get("path", "")).endswith(f"/{target.workflow}"):
         return None
-    return {k: wr.get(k) for k in ("id", "conclusion", "created_at", "head_sha", "html_url")}
+    got = {k: wr.get(k) for k in ("id", "conclusion", "created_at", "head_sha", "html_url")}
+    for k in ("run_started_at", "run_attempt"):   # the kicker's runs are judged by them
+        if k in wr:
+            got[k] = wr[k]
+    return got
 
 
 if __name__ == "__main__":

@@ -372,9 +372,11 @@ PINNED = {
     # the one job `test`: the append-only check, the suite, the ledger re-derivation
     "ci.yml": {"sha256": "0a750ba3ff2ff94d554b54640709620f8ce4d6ed78bfc191de205503f57f387c", "writes": None},
     # WRITER: ERCOT's ladder; commits and pushes Data/ercot
-    "ercot.yml": {"sha256": "a49f3c44e7c54b839ca378543ca36df19c3c1a87c611a938aa248e5836761aa1", "writes": "ercot"},
+    "ercot.yml": {"sha256": "0c8c0becebe762daf3162a0a72aa9de43fd73b0672b0bd80ac4d294c2a11579c", "writes": "ercot"},
+    # read-only: starts jp.yml on the server's evening push when JP's next receipt is missing (D-44)
+    "jp-kicker.yml": {"sha256": "b038c666f4ea7f62a09556d6e18e58e0773b3cf79359848a9a953ca91db4cdf8", "writes": None},
     # WRITER: JP's ladder; commits and pushes Data/jp
-    "jp.yml": {"sha256": "bb13e757d1be883f20fa380b21a2215d66879f8fb74e8a85855965f1d7dd36a4", "writes": "jp"},
+    "jp.yml": {"sha256": "d6b2e818595ec6ffbcf0ab4490233cf43f33734367c06bd53ea1c1a67537d844", "writes": "jp"},
     # read-only: every registered market still reaches origin
     "liveness.yml": {"sha256": "a479901cc898052651cc5ff522a9fcb8c16bdd464cd131fdf05da7cf5cc109af", "writes": None},
     # read-only: every change to main is a PR merge or a writer's push within its paths
@@ -384,7 +386,7 @@ PINNED = {
     # read-only: when each receipt reached GitHub, against its deadline (register T-35)
     "receipt-push-times.yml": {"sha256": "163041dfab1ed9da37ed528941072195074069a2dd9d04856f969ee41de0ae9e", "writes": None},
     # read-only on the repository: the red-main alert (issues and email)
-    "red-main.yml": {"sha256": "133c729af647dd1192015cba54696fed83b53bf90f95bc84eba5d956b3826422", "writes": None},
+    "red-main.yml": {"sha256": "f8f8e9c6a2a8b8e282e8aebaedd61ab3361ccc073b402166d210f78ff18a9c14", "writes": None},
     # read-only: D-36's trigger T2, a receipt stamped within 60 s of its deadline (register T-41)
     "stamp-margin.yml": {"sha256": "3d404f38929485c1f74cdb60755698ee91ba7b7f1a0b50154c4c7b104e1d56d8", "writes": None},
     # read-only: D-36's trigger T1, a write gap of 100 ms or more (register T-41)
@@ -1111,7 +1113,7 @@ def test_jp_ping_is_wired_to_the_pushed_receipt_only():
     assert ping.splitlines()[1:6] == [
         "        if: steps.commit.outputs.receipt_pushed == 'true'",
         "        continue-on-error: true",
-        "        timeout-minutes: 2",
+        "        timeout-minutes: 1",       # pinned: its curl is bounded at 30 s (round 5)
         "        shell: bash",
         "        env:"]
     assert "          JP_HEARTBEAT_URL: ${{ secrets.JP_HEARTBEAT_URL }}" in ping.splitlines()
@@ -1122,6 +1124,320 @@ def test_jp_ping_is_wired_to_the_pushed_receipt_only():
         if other != "jp.yml":
             assert "JP_HEARTBEAT_URL" not in (WORKFLOWS / other).read_text(), other
 
+
+
+# ---- jp.yml: the refresh before the tick and the tick's bound (register D-44) ----
+# Every real start of JP (a rung, a hand start, jp-kicker.yml's dispatch) waits
+# in the one `jp-tick` group. A run that waited there was checked out at the
+# commit it was created at: without the refresh it would tick on a tree without
+# the receipt the run before it committed, commit the day again, and fail on the
+# conflict. And a tick that hung would hold the group past the gate.
+
+def _refresh_runner(tmp_path: Path, *, shape: str = "branch", case: str = "moved") -> tuple[Path, Path, str]:
+    """origin, and a runner as actions/checkout leaves it: a shallow clone at the
+    commit the run was created at, with branch main checked out (a scheduled or
+    dispatched run on main) or a detached HEAD. Then `case`:
+      moved     another run pushed JP's receipt to main since (the usual race);
+      diverged  the runner's commit is not part of main at all;
+      rewound   main was moved back to the parent of the runner's commit.
+    Returns origin, the runner, and main's commit on origin afterwards."""
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", "-q", str(origin), str(seed)], check=True, capture_output=True)
+    _git(seed, "config", "user.email", "t@t"); _git(seed, "config", "user.name", "t")
+    _git(seed, "checkout", "-q", "-b", "main")
+    _write(seed, "Data/jp/receipts.jsonl", "jp-1\n")
+    _git(seed, "add", "-A"); _git(seed, "commit", "-qm", "seed"); _git(seed, "push", "-q", "origin", "main")
+    if case == "rewound":
+        _write(seed, "Data/es/receipts.jsonl", "es-1\n")
+        _git(seed, "add", "-A"); _git(seed, "commit", "-qm", "later"); _git(seed, "push", "-q", "origin", "main")
+    runner = tmp_path / "runner"
+    subprocess.run(["git", "clone", "-q", "--depth", "2", "-b", "main", f"file://{origin}", str(runner)],
+                   check=True, capture_output=True)
+    if shape == "detached":
+        _git(runner, "checkout", "-q", "--detach")
+    if case == "diverged":
+        _git(runner, "config", "user.email", "t@t"); _git(runner, "config", "user.name", "t")
+        _write(runner, "Data/es/receipts.jsonl", "elsewhere\n")
+        _git(runner, "add", "-A"); _git(runner, "commit", "-qm", "not on main")
+    if case == "rewound":
+        _git(seed, "push", "-q", "--force", "origin", "HEAD~1:main")
+    else:
+        _write(seed, "Data/jp/receipts.jsonl", "jp-1\njp-2\n")
+        _git(seed, "commit", "-qam", "data: jp tick"); _git(seed, "push", "-q", "origin", "main")
+    return origin, runner, _git(origin, "rev-parse", "main")
+
+
+def _run_refresh(runner: Path, path: str | None = None) -> subprocess.CompletedProcess:
+    """The step as Actions runs it, with its retry sleep made instant; the
+    script itself is not altered."""
+    step = _step("jp.yml", "Refresh to main")
+    env = dict(os.environ, PATH=path) if path else None
+    return subprocess.run([*conftest.github_shell(step), "sleep() { :; }\n" + step["run"]],
+                          cwd=runner, capture_output=True, text=True, env=env)
+
+
+@pytest.mark.parametrize("shape", ["branch", "detached"])
+def test_jp_ticks_on_main_as_it_is_when_the_job_starts(tmp_path, shape):
+    origin, runner, tip = _refresh_runner(tmp_path, shape=shape)
+    created_at = _git(runner, "rev-parse", "HEAD")
+    r = _run_refresh(runner)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _git(runner, "rev-parse", "HEAD") == tip
+    assert (runner / "Data/jp/receipts.jsonl").read_text() == "jp-1\njp-2\n", \
+        "the tick must see the receipt the run before it pushed"
+    assert f"tick tree: main at {tip} (the run was created at {created_at})" in r.stdout
+    assert _git(runner, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("case", ["diverged", "rewound"])
+@pytest.mark.parametrize("shape", ["branch", "detached"])
+def test_jp_refresh_fails_loudly_unless_the_tree_is_main(tmp_path, shape, case):
+    """Rewound: main moved back behind this run's commit. A fast-forward merge
+    says "Already up to date" there and leaves the old tree (review, round 1);
+    the step must see the tree is not main and stop before the tick."""
+    origin, runner, tip = _refresh_runner(tmp_path, shape=shape, case=case)
+    before = _git(runner, "rev-parse", "HEAD")
+    r = _run_refresh(runner)
+    assert r.returncode != 0, r.stdout + r.stderr
+    assert _git(runner, "rev-parse", "HEAD") == before
+    assert "tick tree:" not in r.stdout
+    if case == "rewound":
+        assert f"REFRESH FAILED: the tree is at {before} but main is at {tip}" in r.stdout, r.stdout
+
+
+def _flaky_git(tmp_path: Path, fail_fetches: int) -> str:
+    """A PATH whose `git` fails its first `fail_fetches` fetches, then is git."""
+    real = shutil.which("git")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    count = tmp_path / "fetches"
+    count.write_text("0")
+    (bin_dir / "git").write_text(
+        "#!/bin/bash\n"
+        f'if [ "$1" = fetch ]; then n=$(( $(cat "{count}") + 1 )); echo $n > "{count}"; '
+        f'if [ $n -le {fail_fetches} ]; then echo "fatal: unable to access (test)" >&2; exit 128; fi; fi\n'
+        f'exec "{real}" "$@"\n')
+    (bin_dir / "git").chmod(0o755)
+    return f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+
+
+@pytest.mark.parametrize("fails, ok", [(1, True), (2, True), (3, False)])
+def test_jp_refresh_tries_the_fetch_three_times(tmp_path, fails, ok):
+    origin, runner, tip = _refresh_runner(tmp_path)
+    before = _git(runner, "rev-parse", "HEAD")
+    r = _run_refresh(runner, path=_flaky_git(tmp_path, fails))
+    assert (tmp_path / "fetches").read_text().strip() == str(min(fails + 1, 3))
+    if ok:
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert _git(runner, "rev-parse", "HEAD") == tip
+        assert r.stdout.count("fetch of main failed") == fails
+    else:
+        assert r.returncode != 0
+        assert "REFRESH FAILED: main could not be fetched" in r.stdout
+        assert _git(runner, "rev-parse", "HEAD") == before and "tick tree:" not in r.stdout
+
+
+def test_jp_refresh_comes_after_the_checkout_and_before_the_tick():
+    _private_workflows()
+    text = (WORKFLOWS / "jp.yml").read_text()
+    code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    tick = _jobs(code)["tick"]
+    order = [ln.strip() for ln in tick.splitlines() if re.match(r"^      - (name|uses|run):", ln)]
+    i = order.index("- uses: actions/checkout@v4")
+    assert order[i + 1] == "- name: Refresh to main as it is now, before the tick", order
+    assert [n for n, ln in enumerate(order) if "JP tick" in ln][0] > i + 1
+    assert code.count("Refresh to main") == 1, "only the tick job refreshes; the key probe never ticks"
+
+
+JP_STEP_BOUNDS = [1, 2, 2, 1, 2, 5, 4, 1]      # drill, checkout, refresh, setup-uv, uv sync, tick, commit, ping
+PING = "Dead-man ping, only after this run pushed the next JP day's primary receipt"
+
+
+def _check_jp_bounds(text: str) -> None:
+    """jp.yml's tick job, as PARSED: a whole-number job bound within the ruled
+    15 to 20 minutes, a whole-number bound on every step, exactly the agreed
+    list, and the steps' sum at most the job's minus 2; and `continue-on-error`
+    nowhere in the file but on the dead-man ping, where it is True."""
+    job_raw, steps = conftest.job_bounds(text, "tick")
+    job = conftest.plain_int(job_raw)
+    assert 15 <= job <= 20, job
+    bounds = [conftest.plain_int(b) for _, b in steps]
+    assert bounds == JP_STEP_BOUNDS, steps
+    assert sum(bounds) <= job - 2, (job, bounds)
+    wf = conftest.load_workflow(text)
+    ping = [n for n, st in enumerate(wf["jobs"]["tick"]["steps"]) if st.get("name") == PING]
+    assert len(ping) == 1, "the dead-man ping step is gone or doubled"
+    assert conftest.key_paths(wf, "continue-on-error") == [f"/jobs/tick/steps[{ping[0]}]/continue-on-error"]
+    flag = wf["jobs"]["tick"]["steps"][ping[0]]["continue-on-error"]
+    assert isinstance(flag, conftest.Scalar) and flag.style is None and flag == "true", repr(flag)
+
+
+def _jp_text() -> str:
+    _private_workflows()
+    return (WORKFLOWS / "jp.yml").read_text()
+
+
+def test_every_jp_tick_step_has_its_own_bound_inside_the_job_s():
+    """Round 5 (measured on hosted Actions): a job cut by its JOB-level bound
+    ends `cancelled` without the run being cancelled, so `notify` does not run
+    and nothing is emailed; a step cut by its own bound ends the job as
+    `failure`, and `notify` emails. So every step of jp.yml's tick job has its
+    own bound inside the job's. Round 8: read from the parsed file, so no
+    layout, quoting or escaping can show the test something GitHub would not
+    run. The one step allowed to fail without failing the job is the dead-man
+    ping, as the docs say."""
+    _check_jp_bounds(_jp_text())
+
+
+SETUP_UV = "      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: 1\n"
+JOB_BOUND = "    timeout-minutes: 20\n    # THE PUSH CREDENTIAL"
+PING_FLAG = "        continue-on-error: true\n"
+NOTIFY = "  notify:\n    needs: tick\n"
+
+
+@pytest.mark.parametrize("old, new", [
+    # an unbounded ninth step, appended to the tick job's steps
+    (SETUP_UV, SETUP_UV + "      - name: unbounded\n        run: sleep 9999\n"),
+    # a step's bound swallowed by a quoted multi-line name (rounds 7 and 8)
+    (SETUP_UV, '      - uses: astral-sh/setup-uv@v5\n        name: "Set up uv\n        timeout-minutes: 1\n        "\n'),
+    # the JOB's bound swallowed by a quoted multi-line job name (round 8)
+    (JOB_BOUND, '    name: "tick\n    timeout-minutes: 20\n    "\n    # THE PUSH CREDENTIAL'),
+    # an escaped key that IS continue-on-error to YAML (round 8)
+    (SETUP_UV, SETUP_UV + '        "continue\\x2don-error": true\n'),
+    # a plain second continue-on-error, spelled the YAML 1.1 way
+    (SETUP_UV, SETUP_UV + "        continue-on-error: yes\n"),
+    # a duplicate `steps:` (PyYAML would keep the last one silently)
+    (JOB_BOUND, "    timeout-minutes: 20\n    steps: []\n    # THE PUSH CREDENTIAL"),
+    # bounds that are not plain decimals to Actions (round 9: judged by their text)
+    (SETUP_UV, "      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: 010\n"),
+    (SETUP_UV, '      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: "1"\n'),
+    (SETUP_UV, "      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: ${{ 1 }}\n"),
+    (SETUP_UV, "      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: 0b1\n"),     # 1 to PyYAML
+    (SETUP_UV, "      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: 1_\n"),      # 1 to PyYAML
+    (SETUP_UV, '      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: !!int "1"\n'),
+    (SETUP_UV, "      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: !!str 1\n"),   # round 10
+    (SETUP_UV, "      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: ! 1\n"),
+    (SETUP_UV, "      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: true\n"),
+    (SETUP_UV, "      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: 1.0\n"),
+    # the job's bound: 024 (20 to PyYAML, 24 to Actions), over the range, inside the margin
+    (JOB_BOUND, "    timeout-minutes: 024\n    # THE PUSH CREDENTIAL"),
+    (JOB_BOUND, "    timeout-minutes: 21\n    # THE PUSH CREDENTIAL"),
+    (JOB_BOUND, "    timeout-minutes: 19\n    # THE PUSH CREDENTIAL"),      # 18 > 19 - 2: the margin
+    (JOB_BOUND, "    timeout-minutes: 14\n    # THE PUSH CREDENTIAL"),
+    # the ping's flag: `yes` is a string to Actions; quoted, it is a string too
+    (PING_FLAG, "        continue-on-error: yes\n"),
+    (PING_FLAG, '        continue-on-error: "true"\n'),
+    (PING_FLAG, "        continue-on-error: !!str true\n"),                               # round 10
+    # a FALSE continue-on-error on another step: the key's presence is what is refused
+    (SETUP_UV, SETUP_UV + "        continue-on-error: false\n"),
+    # a continue-on-error outside the tick job: the search covers the whole file
+    (NOTIFY, NOTIFY.replace("    needs: tick\n", "    needs: tick\n    continue-on-error: false\n")),
+])
+def test_each_disguise_of_jp_yml_s_bounds_fails_the_check(old, new):
+    """The regressions agreed in round 8, each made on the real file."""
+    text = _jp_text()
+    assert text.count(old) == 1, old
+    with pytest.raises(AssertionError):
+        _check_jp_bounds(text.replace(old, new))
+
+
+def test_the_loader_refuses_duplicate_keys_anywhere():
+    with pytest.raises(AssertionError, match="duplicate key 'a'"):
+        conftest.load_workflow("jobs: {}\nx:\n  a: 1\n  a: 2\n")
+    assert conftest.load_workflow("jobs:\n  t: {steps: [{run: x}]}\n")["jobs"]["t"]["steps"] == [{"run": "x"}]
+
+
+def test_the_loader_constructs_nothing_and_refuses_every_tag(tmp_path):
+    """Round 9: the node graph is read, never constructed, so no YAML 1.1
+    coercion reaches a check, and no tag can run code (a FullLoader or an
+    unsafe loader would; this one is refused before anything is built)."""
+    wf = conftest.load_workflow("on: push\njobs:\n  t:\n    a: yes\n    b: 024\n    c: '1'\n")
+    assert list(wf) == ["on", "jobs"]                         # `on` stays the word, not True
+    t = wf["jobs"]["t"]
+    assert (t["a"], t["a"].style, t["b"], t["c"], t["c"].style) == ("yes", None, "024", "1", "'")
+    marker = tmp_path / "ran"
+    for bad in ('jobs: {}\nx: !!int "1"\n',
+                f'jobs: {{}}\nx: !!python/object/apply:os.system ["touch {marker}"]\n',
+                "jobs: {}\nx: !custom 1\n",
+                "jobs: {}\nx: !!str 1\n",                   # round 10: the same node as a plain 1
+                "jobs: {}\nx: ! 1\n",
+                "jobs: {}\nx: !!map {a: 1}\n",
+                "jobs: {}\nx: !!seq [1]\n",
+                "jobs: !!map {}\n",
+                "%TAG !e! tag:example.com,2000:\n---\njobs: {}\nx: !e!int 1\n"):
+        with pytest.raises(AssertionError, match="explicit tag"):
+            conftest.load_workflow(bad)
+    assert not marker.exists()
+    with pytest.raises(AssertionError, match="merge key"):
+        conftest.load_workflow("jobs: {}\nbase: &b {a: 1}\nx:\n  <<: *b\n")
+
+
+@pytest.mark.parametrize("text, ok", [("1", True), ("20", True), ("010", False), ("0", False), ("0b1", False),
+                                      ("1_", False), ("1.0", False), ("true", False), ("", False), ("-1", False)])
+def test_plain_int_takes_plain_decimals_only(text, ok):
+    if ok:
+        assert conftest.plain_int(conftest.Scalar(text, None)) == int(text)
+    else:
+        with pytest.raises(AssertionError):
+            conftest.plain_int(conftest.Scalar(text, None))
+    with pytest.raises(AssertionError):
+        conftest.plain_int(conftest.Scalar("1", '"'))           # quoted is never plain
+    with pytest.raises(AssertionError):
+        conftest.plain_int(1)                                    # a constructed int is not a node's text
+
+
+# ---- no server commit may carry a marker that stops GitHub starting workflows ----
+# jp-kicker.yml (register D-44) is started by the server's own push. GitHub
+# starts no push workflow for a push whose commit message holds one of these
+# markers, so one in the server's message would silently switch the kicker off,
+# and ci and the provenance check with it.
+SKIP_MARKER = re.compile(r"\[(skip ci|ci skip|no ci|skip actions|actions skip)\]"
+                         r"|skip-checks\s*:\s*true", re.IGNORECASE)
+
+
+def test_the_skip_marker_pattern_catches_every_spelling():
+    for msg in ("data: tick 2026-12-04 [skip ci]", "[CI SKIP] x", "x [no ci]", "[skip actions]",
+                "[Actions Skip]", "data: tick\n\nskip-checks: true", "skip-checks:true"):
+        assert SKIP_MARKER.search(msg), msg
+    for msg in ("data: tick 2026-12-04", "data: jp tick 2026-12-04", "skip ci", "[skip]"):
+        assert not SKIP_MARKER.search(msg), msg
+
+
+def test_the_servers_tick_commit_carries_no_skip_marker(tmp_path, monkeypatch, capsys):
+    """git_backup's real message, subject and body, as it reaches origin."""
+    origin, server, _ = _diverged(tmp_path)
+    _write(server, "Data/es/receipts.jsonl", "es-1\nes-2\n")
+    monkeypatch.setattr(cli, "REPO", server)
+    cli.git_backup("2026-12-04")
+    assert "backup: pushed" in capsys.readouterr().out
+    msg = _git(origin, "log", "-1", "--format=%B", "main")
+    assert msg.startswith("data: tick 2026-12-04"), msg
+    assert not SKIP_MARKER.search(msg), msg
+
+
+# Every file outside the workflows that commits to the private repository's
+# main from the server: the tick's backup (src/talea/__main__.py, which
+# scripts/server_tick.sh runs) and the weekly maintenance. Each must still hold
+# its commit, so the list cannot go stale quietly; a new committer is added here.
+COMMITTERS = ("src/talea/__main__.py", "scripts/weekly_maintenance.sh")
+
+
+def test_no_code_that_commits_names_a_skip_marker():
+    """Code lines only: a comment that explains the marker is not a message."""
+    bad = {}
+    for rel in COMMITTERS:
+        text = (ROOT / rel).read_text()
+        assert "git commit" in text or 'run("commit"' in text, f"{rel} no longer commits"
+        code = [l for l in text.splitlines() if not l.lstrip().startswith("#")]
+        bad.update({rel: m.group(0) for l in code if (m := SKIP_MARKER.search(l))})
+    assert not bad, bad
+
+
+def test_no_workflow_names_a_skip_marker():
+    bad = {p.name: m.group(0) for p in _private_workflows() if (m := SKIP_MARKER.search(p.read_text()))}
+    assert not bad, bad
 
 def _workflow_files(root: Path = ROOT) -> list[Path]:
     """Every entry of .github/workflows/, and ONE RULE for all of them: each is

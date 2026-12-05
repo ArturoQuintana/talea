@@ -112,3 +112,103 @@ def github_shell(step: dict) -> list[str]:
     if step["shell"] not in GITHUB_BASH:
         raise AssertionError(f"step {step['name']!r}: shell {step['shell']!r} is not one these tests model")
     return GITHUB_BASH[step["shell"]]
+
+
+class Scalar(str):
+    """A scalar as written in the workflow: its text, and its quoting style
+    (None for a plain scalar, '"' or "'" for quoted ones, '|' or '>' for block
+    scalars). No YAML type is ever applied to it."""
+    def __new__(cls, text: str, style):
+        obj = super().__new__(cls, text)
+        obj.style = style
+        return obj
+
+
+def load_workflow(text: str) -> dict:
+    """A workflow file as a tree of dicts, lists and Scalars, built from
+    PyYAML's NODE graph (`yaml.compose` with `yaml.BaseLoader`, whose resolver
+    has no implicit types): nothing is constructed, so no YAML 1.1 coercion
+    (`yes` to True, `024` to 20, `0b1` or `1_` to 1) ever reaches a check, and
+    no tag can run code. What is refused, anywhere in the file:
+      - a duplicate key (PyYAML's own loaders keep the last one silently;
+        GitHub rejects it);
+      - any explicit tag, such as `!!int`, `!!str`, `!` or `!!python/...`:
+        judged at the PARSER's event layer, where a scalar or a collection
+        written without a tag has tag None (review, round 10: BaseLoader gives
+        an explicit `!!str 1` the same node tag and style as a plain `1`, so a
+        node-level check could not see it); the node-level check stays as a
+        second guard;
+      - a merge key `<<`.
+    The checks then judge each scalar's TEXT and style: a bound must be a
+    plain decimal without a leading zero (`plain_int`), and the dead-man
+    ping's `continue-on-error` must be the plain word `true`. PyYAML is in the
+    `dev` group only and is imported here, so a public copy of these tests
+    collects without reading any workflow."""
+    import yaml
+    plain = {"tag:yaml.org,2002:str", "tag:yaml.org,2002:seq", "tag:yaml.org,2002:map"}
+
+    def build(node):
+        assert node.tag in plain, (
+            f"an explicit tag {node.tag!r} at line {node.start_mark.line + 1} is refused")
+        if isinstance(node, yaml.ScalarNode):
+            return Scalar(node.value, node.style)
+        if isinstance(node, yaml.SequenceNode):
+            return [build(n) for n in node.value]
+        out: dict = {}
+        for key_node, value_node in node.value:
+            key = build(key_node)
+            assert isinstance(key, Scalar), f"a non-scalar key at line {key_node.start_mark.line + 1}"
+            assert key != "<<", f"a merge key at line {key_node.start_mark.line + 1} is refused"
+            assert key not in out, f"duplicate key {str(key)!r} at line {key_node.start_mark.line + 1}"
+            out[key] = build(value_node)
+        return out
+
+    for event in yaml.parse(text, Loader=yaml.BaseLoader):
+        if isinstance(event, (yaml.ScalarEvent, yaml.MappingStartEvent, yaml.SequenceStartEvent)):
+            assert event.tag is None, (
+                f"an explicit tag {event.tag!r} at line {event.start_mark.line + 1} is refused")
+    root = yaml.compose(text, Loader=yaml.BaseLoader)
+    assert root is not None, "an empty workflow"
+    got = build(root)
+    assert isinstance(got, dict) and isinstance(got.get("jobs"), dict), "no `jobs` mapping"
+    return got
+
+
+def plain_int(value) -> int:
+    """A bound as Actions reads it: a PLAIN scalar of decimal digits with no
+    leading zero. Anything else (quoted, a block, `010`, `0b1`, `1_`, `1.0`,
+    `true`, an expression, a missing value) is refused."""
+    import re
+    assert isinstance(value, Scalar) and value.style is None, f"not a plain scalar: {value!r}"
+    assert re.fullmatch(r"[1-9][0-9]*", value), f"not a plain decimal: {str(value)!r}"
+    return int(value)
+
+
+def job_bounds(text: str, job: str) -> tuple[object, list[tuple[str, object]]]:
+    """(the job's `timeout-minutes`, [(each step's label, its own
+    `timeout-minutes`, or None when it has none)]), from the parsed node tree:
+    what GitHub will run, whatever the layout or quoting. Values come back as
+    Scalars; the caller judges them with plain_int and the pinned lists."""
+    spec = load_workflow(text)["jobs"][job]
+    assert isinstance(spec, dict), f"job {job!r} is not a mapping"
+    steps = spec.get("steps")
+    assert isinstance(steps, list) and steps and all(isinstance(st, dict) for st in steps), (
+        f"job {job!r} has no list of step mappings")
+    def label(st: dict) -> str:
+        return str(st.get("name") or st.get("uses") or st.get("run") or "?")[:80]
+    return spec.get("timeout-minutes"), [(label(st), st.get("timeout-minutes")) for st in steps]
+
+
+def key_paths(node, key: str, path: str = "") -> list[str]:
+    """Every place in a parsed workflow where a mapping holds `key`."""
+    found = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            here = f"{path}/{k}"
+            if k == key:
+                found.append(here)
+            found += key_paths(v, key, here)
+    elif isinstance(node, list):
+        for n, v in enumerate(node):
+            found += key_paths(v, key, f"{path}[{n}]")
+    return found

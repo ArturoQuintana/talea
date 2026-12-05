@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -375,9 +375,9 @@ def test_mirror_runs_are_read_without_the_token_when_github_refuses_it():
 def test_red_main_workflow_is_wired_and_read_only():
     text = private_file(".github/workflows/red-main.yml").read_text()
     assert re.search(r"workflow_run:\s*\n\s*workflows: \[ci, origin-liveness, mirror-freshness, receipt-push-times, "
-                     r"write-gap, stamp-margin, main-push-provenance\]", text), \
+                     r"write-gap, stamp-margin, main-push-provenance, jp-kicker\]", text), \
         ("must run after every CI, origin-liveness, mirror-freshness, receipt-push-times, write-gap, "
-         "stamp-margin and main-push-provenance run")
+         "stamp-margin, main-push-provenance and jp-kicker run")
     assert "branches: [main]" in text
     assert re.search(r'- cron:\s*"\d+ \d+ \* \* \*"', text), "must repeat daily while red"
     assert "workflow_dispatch" in text and "--drill" in text, "must be drillable on demand"
@@ -464,7 +464,7 @@ def test_a_red_freshness_run_opens_its_own_issue_and_says_what_red_means():
     assert _go(gh, "workflow_run", target=rma.FRESHNESS) == 0
     assert gh.log == [("create", rma.FRESHNESS.title, "owner")]
     assert gh.read == ("mirror-freshness.yml", None)
-    assert len({t.title for t in rma.TARGETS.values()}) == len(rma.TARGETS) == 9
+    assert len({t.title for t in rma.TARGETS.values()}) == len(rma.TARGETS) == 10
     assert "mirror freshness RED on the mirror" in FakeSMTP.sent[-1]["Subject"]
     still = rma.build_email("email_still_red", {"days": 1, "failed_runs": 3},
                             sender="a@example.test", to="b@example.test", target=rma.FRESHNESS)
@@ -624,6 +624,268 @@ def test_a_red_provenance_run_opens_its_own_issue():
     assert gh.log == [("create", rma.PROVENANCE.title, "owner")]
     assert gh.read == ("main-push-provenance.yml", None)
     assert "main push provenance RED on main" in FakeSMTP.sent[-1]["Subject"]
+
+
+# --- the tenth target: JP's kicker (jp-kicker.yml, register D-44) ---
+
+def _step_alone(text: str, name: str) -> tuple[str, int]:
+    """The named step of red-main.yml alone, and its indentation: from its own
+    line to the next line that starts a step of any kind, or to the end of the
+    steps list."""
+    lines = text.splitlines()
+    start = next(i for i, ln in enumerate(lines) if re.fullmatch(rf"\s*- name: {re.escape(name)}", ln))
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    end = start + 1
+    while end < len(lines):
+        ln = lines[end]
+        body = ln.lstrip()
+        if body and (len(ln) - len(body) < indent
+                     or (len(ln) - len(body) == indent and body.startswith("-"))):
+            break
+        end += 1
+    return "\n".join(lines[start:end]), indent
+
+
+def test_red_main_workflow_also_reports_the_jp_kicker():
+    """Both halves of the wiring, as for provenance: triggered by the kicker's
+    runs (by its `name:`), and a step that reads them, each key at its exact
+    column."""
+    name = re.search(r"^name:\s*(\S+)\s*$",
+                     private_file(".github/workflows/jp-kicker.yml").read_text(), re.M).group(1)
+    text = private_file(".github/workflows/red-main.yml").read_text()
+    listed = re.search(r"workflow_run:\s*\n\s*workflows: \[([^\]]*)\]", text).group(1)
+    assert name in [w.strip() for w in listed.split(",")]
+    step, indent = _step_alone(text, "Report JP's kicker (issue + email)")
+    key = " " * (indent + 2)
+    var = key + "  "
+    assert re.search(rf"^{key}if: \$\{{\{{ always\(\) && !inputs\.drill \}}\}}[ ]*$", step, re.M), step
+    assert re.search(rf"^{key}run: uv run --no-project python scripts/red_main_alert\.py "
+                     rf"--target kicker[ ]*$", step, re.M), step
+    for secret in ("ALERT_SMTP_USER", "ALERT_SMTP_PASSWORD", "ALERT_EMAIL_TO"):
+        assert re.search(rf"^{var}{secret}: \$\{{\{{ secrets\.{secret} \}}\}}[ ]*$", step, re.M), secret
+    assert rma.TARGETS["kicker"].workflow == "jp-kicker.yml"
+
+
+def test_a_red_kicker_run_opens_its_own_issue():
+    gh = FakeGitHub([_run("failure", "2026-12-04T16:01:30Z")])
+    assert _go(gh, "workflow_run", target=rma.KICKER) == 0
+    assert gh.log == [("create", rma.KICKER.title, "owner")]
+    assert gh.read == ("jp-kicker.yml", None)
+    assert "JP kicker RED on main" in FakeSMTP.sent[-1]["Subject"]
+    assert "never red" in rma.KICKER.why       # a correct skip is not what this reports
+
+
+def _krun(conclusion: str, started: str, sha: str = "k" * 40) -> dict:
+    return dict(_run(conclusion, started, sha), run_started_at=started)
+
+
+KICK_RED = _krun("failure", "2026-11-09T16:01:20Z", "f" * 40)          # the evening: red
+KICK_MORNING = _krun("success", "2026-11-10T10:00:30Z", "e" * 40)      # outside the window
+
+
+def _kicker_issue():
+    return {"number": 5, "title": rma.KICKER.title, "html_url": "https://example.test/issues/5",
+            "created_at": "2026-11-09T16:05:00Z"}
+
+
+@pytest.mark.parametrize("event", ["workflow_run", "schedule"])
+def test_a_morning_outside_window_run_never_closes_the_kicker_issue(event):
+    """Review, round 1: any green kicker run closed the issue, so a lasting
+    fault went red every evening and "green again" every morning, and the daily
+    reminder never fired. The morning's run is green but says nothing."""
+    gh = FakeGitHub([KICK_MORNING, KICK_RED], issue=_kicker_issue())
+    assert _go(gh, event, target=rma.KICKER) == 0
+    assert not any(e[0] == "close" for e in gh.log), gh.log
+    assert not any("green" in m["Subject"].lower() for m in FakeSMTP.sent)
+    if event == "schedule":
+        assert any(e[0] == "comment" and "Still red" in e[2] for e in gh.log), gh.log
+
+
+def test_an_in_window_green_kicker_run_closes_the_issue():
+    healed = _krun("success", "2026-11-09T23:10:00Z", "d" * 40)          # inside, and after the red
+    gh = FakeGitHub([KICK_MORNING, healed, KICK_RED], issue=_kicker_issue())
+    assert _go(gh, "workflow_run", target=rma.KICKER) == 0
+    assert ("close", 5) in gh.log
+
+
+def test_a_red_kicker_run_counts_at_any_hour():
+    gh = FakeGitHub([_krun("failure", "2026-11-10T10:00:30Z")])
+    assert _go(gh, "workflow_run", target=rma.KICKER) == 0
+    assert gh.log == [("create", rma.KICKER.title, "owner")]
+
+
+@pytest.mark.parametrize("run, counts", [
+    (_krun("success", "2026-11-09T15:00:00Z"), True),
+    (_krun("success", "2026-11-10T00:49:59Z"), True),
+    (_krun("success", "2026-11-10T00:50:00Z"), False),
+    (_krun("success", "2026-11-09T14:59:59Z"), False),
+    (_run("success", "2026-11-09T16:01:20Z"), False),                    # no start time: never green
+    (dict(_run("success", "2026-11-09T16:01:20Z"), run_started_at="not a time"), False),
+    (_krun("failure", "2026-11-09T10:00:00Z"), True),
+    (_krun("timed_out", "2026-11-09T10:00:00Z"), True),
+    (_krun("cancelled", "2026-11-09T16:00:00Z"), True),                  # kept; main_state ignores it
+])
+def test_which_kicker_runs_count(run, counts):
+    assert rma.kicker_run_counts(run) is counts
+
+
+def test_red_main_s_window_is_the_kicker_s_own():
+    """One window, read from scripts/jp_kicker.py, checked minute by minute
+    over a day: red-main can never call a run in-window that the kicker
+    called outside, or the reverse."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("jp_kicker_for_red_main", ROOT / "scripts" / "jp_kicker.py")
+    jk = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(jk)
+    start = datetime(2026, 11, 9, tzinfo=timezone.utc)
+    for m in range(24 * 60):
+        at = start + timedelta(minutes=m)
+        run = _krun("success", at.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        assert rma.kicker_run_counts(run) is jk.in_window(at), at
+
+
+def _rerun(conclusion: str, created: str, started: str, sha: str) -> dict:
+    """A run first created at `created`, whose latest attempt started at `started`."""
+    return dict(_run(conclusion, created, sha), run_started_at=started)
+
+
+# Monday's run, re-run on Tuesday evening; Tuesday's own run in between. GitHub
+# lists runs by creation, so Tuesday's comes first in the listing.
+TUE_RED = _rerun("failure", "2026-11-09T16:01:20Z", "2026-11-09T16:01:20Z", "c" * 40)
+MON_RERUN_GREEN = _rerun("success", "2026-11-08T16:01:20Z", "2026-11-09T20:30:00Z", "b" * 40)
+TUE_GREEN = _rerun("success", "2026-11-09T16:01:20Z", "2026-11-09T16:01:20Z", "c" * 40)
+MON_RERUN_RED = _rerun("failure", "2026-11-08T16:01:20Z", "2026-11-09T20:30:00Z", "b" * 40)
+
+
+def test_an_in_window_rerun_after_a_newer_failure_is_where_it_ran_green():
+    """Review, round 2: runs were ordered by creation, so a green re-run of
+    Monday's run after Tuesday's failure stood BEHIND that failure and the
+    issue stayed red. Placed by its attempt's start, it is the newest: green."""
+    gh = FakeGitHub([TUE_RED, MON_RERUN_GREEN], issue=_kicker_issue())
+    assert _go(gh, "workflow_run", target=rma.KICKER) == 0
+    assert ("close", 5) in gh.log
+
+
+def test_a_red_rerun_after_a_newer_green_run_is_red():
+    gh = FakeGitHub([TUE_GREEN, MON_RERUN_RED])
+    assert _go(gh, "workflow_run", target=rma.KICKER) == 0
+    assert gh.log == [("create", rma.KICKER.title, "owner")]
+    assert "2026-11-09T20:30:00Z" in FakeSMTP.sent[-1].get_content()      # the attempt's time
+
+
+def test_other_targets_keep_the_creation_order():
+    """Only the kicker is placed by attempt: CI's state is what it always was."""
+    gh = FakeGitHub([TUE_RED, MON_RERUN_GREEN])
+    assert _go(gh, "workflow_run") == 0
+    assert gh.log == [("create", rma.CI.title, "owner")]
+
+
+def test_by_attempt_places_each_run_at_its_attempt_s_start():
+    got = rma.by_attempt([TUE_RED, MON_RERUN_GREEN, _run("failure", "2026-11-01T10:00:00Z"),
+                          dict(_run("failure", "2026-11-02T10:00:00Z"), run_started_at="garbled")])
+    assert [r["created_at"] for r in got] == ["2026-11-09T20:30:00Z", "2026-11-09T16:01:20Z",
+                                              "2026-11-02T10:00:00Z", "2026-11-01T10:00:00Z"]
+    assert TUE_RED["created_at"] == "2026-11-09T16:01:20Z"                  # the inputs are not changed
+
+
+def test_a_kicker_module_that_cannot_load_keeps_the_issue_and_fails_red_main(monkeypatch, tmp_path, capsys):
+    """Review, round 2: an unloadable scripts/jp_kicker.py raised out of run()
+    and nothing was filed. Now no green run can count (the issue cannot
+    close), red runs still open it, and red-main's own run fails."""
+    broken = tmp_path / "scripts"
+    broken.mkdir()
+    (broken / "jp_kicker.py").write_text("raise SyntaxError('broken on purpose')\n")
+    (broken / "red_main_alert.py").write_text("")
+    monkeypatch.setattr(rma, "__file__", str(broken / "red_main_alert.py"))
+    monkeypatch.setattr(rma, "_KICKER_MODULE", None)
+    healed = _krun("success", "2026-11-09T23:10:00Z", "d" * 40)
+    gh = FakeGitHub([healed, KICK_RED], issue=_kicker_issue())
+    assert _go(gh, "workflow_run", target=rma.KICKER) == 1
+    assert not any(e[0] == "close" for e in gh.log), gh.log
+    assert "jp_kicker.py could not be loaded (SyntaxError)" in capsys.readouterr().out
+    gh = FakeGitHub([_krun("failure", "2026-11-10T10:00:30Z")])
+    assert _go(gh, "workflow_run", target=rma.KICKER) == 1
+    assert gh.log == [("create", rma.KICKER.title, "owner")]
+
+
+def _attempt(conclusion: str, started: str, attempt, run_id: int = 77, sha: str = "a" * 40) -> dict:
+    """Run `run_id` (created 2026-11-09T16:01:20Z) at attempt `attempt`."""
+    r = dict(_run(conclusion, "2026-11-09T16:01:20Z", sha), id=run_id, run_started_at=started)
+    r["html_url"] = f"https://example.test/runs/{run_id}"
+    if attempt is not None:
+        r["run_attempt"] = attempt
+    return r
+
+
+def _kicker_event(tmp_path, wr: dict) -> dict:
+    event = tmp_path / "event.json"
+    event.write_text(rma.json.dumps({"workflow_run": dict(wr, path=".github/workflows/jp-kicker.yml",
+                                                          repository={"full_name": "o/r"})}))
+    env = {"GITHUB_EVENT_NAME": "workflow_run", "GITHUB_EVENT_PATH": str(event), "GITHUB_REPOSITORY": "o/r"}
+    return rma.triggering_run(env, rma.KICKER, None)
+
+
+def test_a_fresh_failure_hidden_behind_a_stale_listed_success_is_red(tmp_path):
+    """Agreed fix (C1, 2026-12-04): GitHub's listing can still show attempt 1
+    (green) when attempt 2 of the same run completes red. The event carries the
+    same URL, so it used to be dropped as "already listed", and the failure was
+    never seen. Now the event's newer attempt wins."""
+    listed = _attempt("success", "2026-11-09T16:01:20Z", 1)
+    trigger = _kicker_event(tmp_path, _attempt("failure", "2026-11-09T21:00:00Z", 2))
+    assert trigger["run_attempt"] == 2 and trigger["run_started_at"] == "2026-11-09T21:00:00Z"
+    gh = FakeGitHub([listed])
+    assert _go(gh, "workflow_run", target=rma.KICKER, trigger=trigger) == 0
+    assert gh.log == [("create", rma.KICKER.title, "owner")]
+
+
+def test_a_stale_event_never_beats_a_newer_listed_attempt(tmp_path):
+    """The twin: the listing already shows attempt 3 (green); the event is
+    attempt 2's (red), delivered late. The listed attempt wins: nothing opens."""
+    listed = _attempt("success", "2026-11-09T22:00:00Z", 3)
+    trigger = _kicker_event(tmp_path, _attempt("failure", "2026-11-09T21:00:00Z", 2))
+    gh = FakeGitHub([listed])
+    assert _go(gh, "workflow_run", target=rma.KICKER, trigger=trigger) == 0
+    assert gh.log == []
+
+
+@pytest.mark.parametrize("listed_attempt, event_attempt, event_wins", [
+    (1, 2, True), (2, 2, True), (3, 2, False),
+    (None, 2, True), (2, None, True), ("2", 1, True), (True, 1, True),
+])
+def test_reconcile_attempt_rule(listed_attempt, event_attempt, event_wins):
+    listed = _attempt("success", "2026-11-09T16:01:20Z", listed_attempt)
+    other = _attempt("success", "2026-11-08T16:01:20Z", 1, run_id=76, sha="b" * 40)
+    trigger = _attempt("failure", "2026-11-09T21:00:00Z", event_attempt)
+    runs, left = rma.reconcile_attempt([listed, other], trigger)
+    assert left is None
+    mine = [r for r in runs if r["id"] == 77]
+    assert len(mine) == 1 and other in runs
+    assert mine[0]["conclusion"] == ("failure" if event_wins else "success")
+
+
+def test_reconcile_attempt_leaves_an_unlisted_event_and_no_event_alone():
+    listed = _attempt("success", "2026-11-09T16:01:20Z", 1)
+    new = _attempt("failure", "2026-11-09T21:00:00Z", 1, run_id=78)
+    assert rma.reconcile_attempt([listed], new) == ([listed], new)
+    assert rma.reconcile_attempt([listed], None) == ([listed], None)
+
+
+def test_other_targets_keep_the_url_rule_for_the_event():
+    """CI is not placed by attempt: an event of an already-listed run is still
+    dropped there, as before."""
+    listed = _attempt("success", "2026-11-09T16:01:20Z", 1)
+    trigger = _attempt("failure", "2026-11-09T21:00:00Z", 2)
+    gh = FakeGitHub([listed])
+    assert _go(gh, "workflow_run", trigger=trigger) == 0
+    assert gh.log == []
+
+
+def test_the_kicker_s_triggering_run_keeps_its_start_time(tmp_path):
+    event = tmp_path / "event.json"
+    wr = dict(KICK_RED, id=9, path=".github/workflows/jp-kicker.yml", repository={"full_name": "o/r"})
+    event.write_text(rma.json.dumps({"workflow_run": wr}))
+    env = {"GITHUB_EVENT_NAME": "workflow_run", "GITHUB_EVENT_PATH": str(event), "GITHUB_REPOSITORY": "o/r"}
+    assert rma.triggering_run(env, rma.KICKER, None)["run_started_at"] == KICK_RED["run_started_at"]
 
 # --- a failure a newer green run hid (register T-38, 2026-11-16) ---
 # red-main read the NEWEST decisive run, so a failed run F followed by a green
