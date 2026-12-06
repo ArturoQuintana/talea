@@ -143,6 +143,19 @@ A cron edited on an existing workflow does not restart the clock; the
 first gap under the new schedule may be up to a day longer than the threshold
 allows, and the false alarm closes itself at the next scheduled run.
 
+THE MANUAL CLOSE (the two targets placed by attempt, the kicker and the
+token-route check): red-main never closes their issue and never sends the green
+email; a person checks a green run and closes it. Each pass writes ONE batch of
+red runs to report (one create, or one body edit of the open incident), each
+named `<url> (attempt N, ...)`, with a hidden red-pending line of
+`<id>@<attempt>` keys; the red email for those keys is required and retried on
+every pass until red-main's own RED_SENT comment records it; a counted green
+later than the latest reported red sends one check-and-close request
+(CHECK_PENDING, the email, then CHECK_SENT); a red after that request is
+reported at once; the daily schedule sends one reminder while the incident is
+open (see _manual). For EVERY target an email counts as sent only when the
+server accepted the operator's address (notify).
+
 Stdlib-only, like verify_ledger.py. No address or credential lives in this file:
 ALERT_SMTP_USER / ALERT_SMTP_PASSWORD / ALERT_EMAIL_TO come from the workflow's
 secrets. Without them the email is skipped (and said so) — the issue still files.
@@ -159,6 +172,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+from email.utils import getaddresses
 from pathlib import Path
 from typing import NamedTuple
 
@@ -180,8 +194,28 @@ class Target(NamedTuple):
     counts: object = None
     # True: each run is placed in time by its latest attempt's start
     # (`run_started_at`), not by when the run was first created, so a re-run
-    # stands where it ran. Only the kicker, whose window is judged on that field.
+    # stands where it ran; and the triggering event and a listed row of the same
+    # run are reconciled by attempt. The kicker (whose window is judged on that
+    # field) and the token-route check (which judges main as it is when it runs).
     by_attempt: bool = False
+    # How the emails and comments name a run's commit. The default is the commit
+    # the run checked. A target whose check reads main as it is when it runs
+    # names it the TRIGGERING commit and says where the judged one is logged.
+    commit_word: str = "commit"
+    commit_note: str = ""
+
+
+def _commit(target: Target, sha: str, tick: str = "") -> str:
+    """'(commit abc1234)', or the target's own words for it."""
+    note = f"; {target.commit_note}" if target.commit_note else ""
+    return f"({target.commit_word} {tick}{sha[:7]}{tick}{note})"
+
+
+def _green_at(target: Target, sha: str, url: str) -> str:
+    """The closing comment: 'Green again at `abc1234`: <url>', or the target's own words."""
+    word = "" if target.commit_word == "commit" else f"{target.commit_word} "
+    note = f" ({target.commit_note[0].upper()}{target.commit_note[1:]}.)" if target.commit_note else ""
+    return f"Green again at {word}`{sha[:7]}`: {url}{note}"
 
 
 CI = Target("ci.yml", "CI is red on main", "CI", "on main", "CI on main", "main",
@@ -281,10 +315,8 @@ def kicker_run_counts(run: dict) -> bool:
         _KICKER_MODULE = module
     if run.get("conclusion") != "success":
         return True
-    try:
-        return _KICKER_MODULE.in_window(_at(run["run_started_at"]))
-    except (KeyError, TypeError, ValueError, AttributeError):
-        return False
+    start = trusted_start(run)         # readable, with a zone, or the run counts as nothing
+    return start is not None and _KICKER_MODULE.in_window(start)
 
 
 KICKER = Target(
@@ -296,11 +328,30 @@ KICKER = Target(
     "already on main, a jp.yml run already going) is never red. A step that ran past its "
     "own time bound is red too, with no OUTCOME line in its log when the step was cut off "
     "(for example by an answer from GitHub that kept trickling past the kicker's deadline). "
-    "A failed step before the check: the check did not run. The "
-    "next successful run that started inside JP's window (15:00-00:50 UTC) closes this "
-    "issue; the morning's outside-window runs neither close nor reopen it. Runs are placed "
+    "A failed step before the check: the check did not run. red-main never closes this "
+    "issue: a person checks a green run and closes it. The next successful run that started "
+    "inside JP's window (15:00-00:50 UTC) sends a check-and-close request; the morning's "
+    "outside-window runs say nothing. Runs are placed "
     "in time by their latest attempt's start, so a re-run stands where it ran.",
     kicker_run_counts, True)
+TOKEN_ROUTE = Target(
+    "token-route-freshness.yml", "Token-route data on main is stale",
+    "token-route freshness", "on main", "The token-route freshness check", "token route",
+    "Red can mean either; the run log is the authority. STALE (exit 1): the newest delivery "
+    "date in Data/esios_prices.json on main is before the most recent Sunday whose 13:00 "
+    "Madrid has passed, so the server's weekly token-route refresh did not reach main (a "
+    "blocked or expired ESIOS_TOKEN, a fetch that returned no days, or a weekly run that did "
+    "not commit or push; the server's journal has the reason). CANNOT JUDGE (exit 2): main "
+    "could not be fetched, or the file could not be read or held a date that is not a strict "
+    "dd/mm/yyyy day or is after tomorrow. A failed step before the check: the check did not "
+    "run. The commit named here is the one that triggered the run; the check judges main as "
+    "it is when it runs, and its log's \"main at\" line names that commit (a run that failed "
+    "before it identified main has no such line, and says so). Runs are placed "
+    "in time by their latest attempt's start, so a re-run stands where it ran. red-main "
+    "never closes this issue: a person checks a green run and closes it; the next "
+    "successful run sends a check-and-close request.",
+    by_attempt=True, commit_word="triggering commit",
+    commit_note="the run log's \"main at\" line names the commit judged, if the run got that far")
 SCHEDULES = Target(
     "(every scheduled workflow)", "A scheduled workflow has stopped running",
     "scheduled workflows", "", "A scheduled workflow", "schedules",
@@ -309,7 +360,8 @@ SCHEDULES = Target(
     "unwatched. The issue lists each stopped workflow and why.")
 TARGETS = {"ci": CI, "mirror-verify": MIRROR_VERIFY, "liveness": LIVENESS, "freshness": FRESHNESS,
            "push-times": PUSH_TIMES, "schedules": SCHEDULES, "write-gap": WRITE_GAP,
-           "stamp-margin": STAMP_MARGIN, "provenance": PROVENANCE, "kicker": KICKER}
+           "stamp-margin": STAMP_MARGIN, "provenance": PROVENANCE, "kicker": KICKER,
+           "token-route": TOKEN_ROUTE}
 
 TITLE = CI.title
 DRILL_TITLE = "[DRILL] CI is red on main — delivery test"
@@ -352,9 +404,10 @@ def _at(stamp: str) -> datetime:
 
 def with_trigger(runs: list[dict], trigger: dict | None) -> list[dict]:
     """The listed runs, newest first, with the run that triggered this job
-    added if it is decisive and GitHub's listing does not show it yet."""
+    added if it is decisive and GitHub's listing does not show it yet (the
+    same run: same_run, so two rows without a URL are never taken as one)."""
     if (not trigger or trigger.get("conclusion") not in DECISIVE
-            or any(r.get("html_url") == trigger.get("html_url") for r in runs)):
+            or any(same_run(r, trigger) for r in runs)):
         return runs
     return sorted(runs + [trigger], key=lambda r: _at(r["created_at"]), reverse=True)
 
@@ -371,22 +424,100 @@ def _finished(run: dict) -> datetime:
     return _at(run.get("updated_at") or run["created_at"])
 
 
-def covered(streak: list[dict], ended_by: dict, issues: list[dict]) -> bool:
+UNREAD = object()      # an issue's check records could not be read: its open time covers no run
+
+
+class Named(NamedTuple):
+    """What an issue body says of one run URL, for a target placed by attempt:
+    the attempts its mentions name, and whether a mention was untagged, had a
+    malformed tag, or said the attempt could not be read."""
+    tagged: frozenset
+    untagged: bool
+    malformed: bool
+    unknown: bool
+
+
+_TAG_N = re.compile(r" \(attempt ([1-9][0-9]*)[,)]")
+_TAG_UNKNOWN = re.compile(r" \(attempt unknown[,)]")
+
+
+def named_attempts(text: str) -> dict[str, Named]:
+    """Each URL in `text` with what its mentions say right after it: ` (attempt
+    N,` or ` (attempt N)` names attempt N; ` (attempt unknown,` or `)` says the
+    attempt could not be read; any other ` (attempt` is malformed; anything
+    else is untagged. Every mention adds its own fact; none removes another's."""
+    text = text or ""
+    acc: dict[str, list] = {}
+    for m in URL.finditer(text):
+        url = m.group(0).rstrip(".,;:")
+        rest = text[m.start() + len(url):]
+        got = acc.setdefault(url, [set(), False, False, False])
+        if not rest.startswith(" (attempt"):
+            got[1] = True
+        elif n := _TAG_N.match(rest):
+            got[0].add(int(n.group(1)))
+        elif _TAG_UNKNOWN.match(rest):
+            got[3] = True
+        else:
+            got[2] = True
+    return {u: Named(frozenset(g[0]), g[1], g[2], g[3]) for u, g in acc.items()}
+
+
+def attempt_no(run: dict) -> int | None:
+    """The run's attempt, when it reads as a whole number of at least 1."""
+    a = run.get("run_attempt")
+    return a if type(a) is int and a >= 1 else None
+
+
+def named_at(run: dict, named: dict[str, Named]) -> bool:
+    """Does a body (read by named_attempts) name this run AT ITS ATTEMPT? Its
+    attempt tagged; or an untagged mention and attempt 1; or, when its attempt
+    cannot be read, an unknown or untagged mention. A malformed or unknown
+    mention never covers a readable attempt."""
+    n = named.get(run.get("html_url"))
+    if n is None:
+        return False
+    a = attempt_no(run)
+    if a is None:
+        return n.unknown or n.untagged
+    return a in n.tagged or (n.untagged and a == 1)
+
+
+def covered(streak: list[dict], ended_by: dict, issues: list[dict], *, by_attempt: bool = False,
+            boundary=None) -> bool:
     """Was this streak already told? Yes if an issue (of this target's title)
     was open at some instant between its first failure and the success that
-    ended it, or if an issue names one of its runs by its exact URL."""
+    ended it, or if an issue names one of its runs by its exact URL (for a
+    target placed by attempt: names it at its attempt, named_at).
+
+    A target placed by attempt is judged run by run once an issue overlaps the
+    streak. `boundary`: issue -> the start in its latest check-and-close record,
+    None (no record), or UNREAD (its comments could not be read). An overlapping
+    issue's open time covers a run unless the run started after that boundary
+    (open issue or closed), and an UNREAD one covers no run; every run it does
+    not cover must be named at its attempt itself. With no overlapping issue,
+    one run named at its attempt covers the streak, as for every target."""
     first, end = min(_at(r["created_at"]) for r in streak), _finished(ended_by)   # any order
-    urls = {r["html_url"] for r in streak}
-    for i in issues:
-        closed = i.get("closed_at")
-        if _at(i["created_at"]) <= end and (closed is None or _at(closed) >= first):
-            return True
-        if urls & named_urls(i.get("body") or ""):
-            return True
-    return False
+    overlapping = [i for i in issues if _at(i["created_at"]) <= end
+                   and (i.get("closed_at") is None or _at(i["closed_at"]) >= first)]
+    if not by_attempt:
+        urls = {r["html_url"] for r in streak}
+        return bool(overlapping) or any(urls & named_urls(i.get("body") or "") for i in issues)
+    maps = [named_attempts(i.get("body") or "") for i in issues]
+    bounds = [boundary(i) if boundary else None for i in overlapping]
+
+    def admitted(r: dict) -> bool:
+        return any(b is None or (b is not UNREAD and not started_after(r, b)) for b in bounds)
+
+    def named(r: dict) -> bool:
+        return any(named_at(r, n) for n in maps)
+    if bounds:
+        return all(admitted(r) or named(r) for r in streak)
+    return any(named(r) for r in streak)
 
 
-def missed_streaks(runs: list[dict], issues: list[dict], since: datetime) -> list[tuple[list[dict], dict]]:
+def missed_streaks(runs: list[dict], issues: list[dict], since: datetime, *,
+                   by_attempt: bool = False, boundary=None) -> list[tuple[list[dict], dict]]:
     """Red streaks that a success has already ended, with a red run created
     at or after `since`, that no issue covers. Oldest first; each is (its red
     runs, newest first; the success that ended it)."""
@@ -397,7 +528,7 @@ def missed_streaks(runs: list[dict], issues: list[dict], since: datetime) -> lis
             streak.append(r)
             continue
         if (streak and any(_at(x["created_at"]) >= since for x in streak)
-                and not covered(streak, r, issues)):
+                and not covered(streak, r, issues, by_attempt=by_attempt, boundary=boundary)):
             out.append((list(reversed(streak)), r))
         streak = []
     return out
@@ -412,12 +543,16 @@ def enough_history(runs: list[dict], since: datetime) -> bool:
         and decisive[-1]["conclusion"] == "success"
 
 
-def decide(*, red: bool, issue_open: bool, event: str) -> list[str]:
+def decide(*, red: bool, issue_open: bool, event: str, manual: bool = False) -> list[str]:
     """What to do, in order. The first red opens the issue and emails at once;
     while red, only the DAILY schedule repeats (one reminder a day, not one per
-    push — main takes several pushes a day); the first green closes and emails."""
+    push — main takes several pushes a day); the first green closes and emails.
+    `manual` (a target placed by attempt): never a close and never the green
+    email; the daily schedule reminds while the issue is open, red or not."""
     if red and not issue_open:
         return ["open", "email_red"]
+    if manual:
+        return ["remind"] if issue_open and event == "schedule" else []
     if red and event == "schedule":
         return ["comment", "email_still_red"]
     if not red and issue_open:
@@ -430,11 +565,17 @@ def days_red(first_red_at: str, now: datetime) -> int:
     return max(0, (now - start).days)
 
 
+MANUAL_EMAIL = ("red-main never closes this issue for this target: a person checks a green run on "
+                "main and closes it. A reminder follows once a day while it is open.")
+
+
 def build_email(kind: str, facts: dict, *, sender: str, to: str,
                 target: Target = CI) -> EmailMessage:
     """The action wanted comes first; the alert account is always copied."""
     sha = facts.get("sha", "")[:7]
     t = target
+    if sha and t.commit_word != "commit":
+        sha = f"{t.commit_word} {sha}"
     subjects = {
         "email_red": f"talea {t.name} RED {t.where} — {sha}",
         "email_still_red": f"talea {t.name} still RED {t.where} — day {facts.get('days', 0)}",
@@ -445,19 +586,27 @@ def build_email(kind: str, facts: dict, *, sender: str, to: str,
         "email_history_cut": f"talea red-main could not read enough history for {t.name}",
         "email_history_still": f"talea red-main still cannot read enough history for {t.name}",
         "email_history_ok": f"talea red-main reads enough history again for {t.name}",
+        "email_rerun": f"talea {t.name}: a run was re-run (attempt {facts.get('attempt', '')}), "
+                       "which INFRA.md forbids (C1)",
         "email_stopped": f"talea scheduled workflow STOPPED: {facts.get('names', '')}",
         "email_still_stopped": f"talea scheduled workflow still STOPPED — day {facts.get('days', 0)}: "
                                f"{facts.get('names', '')}",
         "email_stopped_changed": f"talea scheduled workflows: the stopped set changed — now: "
                                  f"{facts.get('names', '')}",
         "email_running_again": "talea scheduled workflows: all running again",
+        "email_red_more": f"talea {t.name}: more red runs {t.where} — {sha}",
+        "email_red_again": f"talea {t.name} RED again {t.where} — {sha}",
+        "email_check_and_close": f"talea {t.name} green {t.where}: check and close the issue",
+        "email_still_awaiting_close": f"talea {t.name}: issue still open, awaiting a person's close "
+                                      f"— day {facts.get('days', 0)}",
+        "email_still_open": f"talea {t.name}: issue still open, needs a person — day {facts.get('days', 0)}",
     }
     bodies = {
         "email_red": (
             f"{t.subject} is failing. Open the failing run and fix or escalate:\n"
             f"  {facts.get('run_url', '')}\n\n"
             f"Tracked in: {facts.get('issue_url', '')}\n"
-            f"First red run: {facts.get('first_red_at', '')} (commit {facts.get('first_red_sha', '')[:7]}).\n"
+            f"First red run: {facts.get('first_red_at', '')} {_commit(t, facts.get('first_red_sha', ''))}.\n"
             + ("Found late: a newer run was already green when this was read; the next "
                "email says so and closes the issue." if facts.get("late") else
                "A reminder follows once a day until it is green.")),
@@ -470,7 +619,9 @@ def build_email(kind: str, facts: dict, *, sender: str, to: str,
             f"{t.why}"),
         "email_green": (
             f"{t.subject} is green again. Nothing to do.\n"
-            f"  {facts.get('run_url', '')}\n\n"
+            f"  {facts.get('run_url', '')}\n"
+            + (f"  {_commit(t, facts.get('sha', ''))}\n" if t.commit_note else "")
+            + "\n"
             f"Closed: {facts.get('issue_url', '')}"),
         "email_late_summary": (
             f"{facts.get('streaks', 0)} more red streaks of {t.subject} were never reported "
@@ -493,6 +644,17 @@ def build_email(kind: str, facts: dict, *, sender: str, to: str,
             f"red-main still cannot read enough history for {t.name}; alerts may be missing.\n"
             f"What could not be read in full: {facts.get('what', '')}. Latest run:\n"
             f"  {facts.get('run_url', '')}\n\nTracked in: {facts.get('issue_url', '')}"),
+        "email_rerun": (
+            f"A run of {t.workflow} is at attempt {facts.get('attempt', '')}: someone used GitHub's "
+            f"Re-run on it.\n  {facts.get('run_url', '')}\n\n"
+            f"Runs of {t.subject} are placed in time by their latest attempt, and a re-run can "
+            "leave red-main's issue in the wrong state (a failure missed or placed wrongly, or a "
+            "check-and-close request on an older green): INFRA.md's rule C1 forbids Re-run on this "
+            "workflow. Check that run and "
+            f"the issue \"{t.title}\" by hand. For a fresh run, start a new one (`gh workflow run "
+            f"{t.workflow} --ref main` where the workflow takes a manual start; for JP, "
+            "`gh workflow run jp.yml --ref main`), never Re-run.\n\n"
+            f"Tracked in: {facts.get('issue_url', '')}"),
         "email_history_ok": (
             f"red-main reads enough history again for {t.name}: history readable again.\n"
             f"  {facts.get('run_url', '')}\n\nClosed: {facts.get('issue_url', '')}"),
@@ -512,11 +674,41 @@ def build_email(kind: str, facts: dict, *, sender: str, to: str,
         "email_running_again": (
             "Every scheduled workflow runs on schedule again. Nothing to do.\n"
             f"  {facts.get('run_url', '')}\n\nClosed: {facts.get('issue_url', '')}"),
+        "email_red_more": (
+            f"More red runs of {t.subject} were found and added to the open issue. Open them:\n"
+            f"{facts.get('runs', '')}\n\nTracked in: {facts.get('issue_url', '')}\n{MANUAL_EMAIL}"),
+        "email_red_again": (
+            f"{t.subject} is red again after the last report (a red run after a check-and-close "
+            "request, or a failure red-main cannot place). Open the failing run and fix or escalate:\n"
+            f"{facts.get('runs', '')}\n\nTracked in: {facts.get('issue_url', '')}\n{MANUAL_EMAIL}"),
+        "email_check_and_close": (
+            f"{t.subject} was green at {facts.get('run_url', '')} (attempt {facts.get('attempt', '')}), "
+            f"started {facts.get('started', '')}, later than the reported red "
+            f"{facts.get('red_url', '')}; a person must verify and close this issue:\n"
+            f"  {facts.get('issue_url', '')}\n"
+            + (f"  {_commit(t, facts.get('sha', ''))}\n" if t.commit_note else "")
+            + "\nred-main never closes it for this target. Whoever closes it names, in a comment, "
+            "the green run on main they checked (not a drill), with its run id and time."),
+        "email_still_awaiting_close": (
+            f"The issue for {t.subject} is still open. It was green at {facts.get('run_url', '')} "
+            f"(attempt {facts.get('attempt', '')}), started {facts.get('started', '')}, and the "
+            "check-and-close request went out; a person must verify and close it:\n"
+            f"  {facts.get('issue_url', '')}"),
+        "email_still_open": (
+            f"The issue for {t.subject} is still open and needs a person: {facts.get('reason', '')}.\n"
+            f"  {facts.get('issue_url', '')}\n\n{MANUAL_EMAIL}"),
         "drill": (
             "This is a DRILL. Nothing is wrong and there is nothing to do.\n\n"
             "It proves that a red-main alert reaches both mailboxes and that the\n"
             f"issue channel works: {facts.get('issue_url', '')}"),
     }
+    if t.by_attempt and kind == "email_red":
+        bodies["email_red"] = (
+            f"{t.subject} is failing, or failed and was not reported. Open the failing run and fix "
+            f"or escalate:\n{facts.get('runs', '')}\n\nTracked in: {facts.get('issue_url', '')}\n"
+            + (f"First red run: {facts['first_red_at']} {_commit(t, facts.get('first_red_sha', ''))}.\n"
+               if facts.get("first_red_at") else "")
+            + MANUAL_EMAIL)
     msg = EmailMessage()
     msg["Subject"] = subjects[kind]
     msg["From"] = sender
@@ -798,6 +990,12 @@ class GitHub:
         stamp = since.strftime("%Y-%m-%dT%H:%M:%SZ")
         return [i for i in self._issues(f"state=all&since={stamp}") if i["title"] == title]
 
+    def issues_titled(self, prefix: str, since: datetime) -> list[dict]:
+        """The issues whose title starts with `prefix`, open or closed, updated
+        since `since`."""
+        stamp = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return [i for i in self._issues(f"state=all&since={stamp}") if i["title"].startswith(prefix)]
+
     def open_issue(self, title: str) -> dict | None:
         return next((i for i in self._issues("state=open") if i["title"] == title), None)
 
@@ -839,19 +1037,24 @@ class GitHub:
         self.call("PATCH", f"/issues/{number}", {"state": "closed"})
 
 
-def send(msg: EmailMessage, *, user: str, password: str, _smtp=smtplib.SMTP) -> None:
+def send(msg: EmailMessage, *, user: str, password: str, _smtp=smtplib.SMTP) -> dict:
+    """Send `msg`; return the server's refusal map (the recipients it refused
+    while accepting others). A refusal of every recipient raises."""
     # 587 + STARTTLS, the same path the server's digest uses.
     with _smtp("smtp.gmail.com", 587, timeout=30) as s:
         s.starttls()
         s.login(user, password)
-        s.send_message(msg)
+        return s.send_message(msg) or {}
 
 
 def notify(kind: str, facts: dict, env: dict, *, required: bool = False,
            target: Target = CI, _smtp=smtplib.SMTP) -> bool:
     """Send one alert email. True = sent, or skipped because email is not set up;
     False = failed. With required=True (a drill) "not set up" is a failure too:
-    a drill exists to prove delivery, so it may not pass without sending."""
+    a drill exists to prove delivery, so it may not pass without sending. Sent
+    means the server accepted the OPERATOR's address (ALERT_EMAIL_TO): a refusal
+    of it is a failure even when the alert account's copy (Cc) was accepted, and
+    a refused Cc alone is not. Every target, every email."""
     user, password, to = (env.get(k, "") for k in
                           ("ALERT_SMTP_USER", "ALERT_SMTP_PASSWORD", "ALERT_EMAIL_TO"))
     if not (user and password and to):
@@ -862,13 +1065,18 @@ def notify(kind: str, facts: dict, env: dict, *, required: bool = False,
         print("[red-main] email not configured (ALERT_* secrets missing) — skipped")
         return True
     try:
-        send(build_email(kind, facts, sender=user, to=to, target=target),
-             user=user, password=password, _smtp=_smtp)
-        print(f"[red-main] email sent: {kind}")
-        return True
+        refused = send(build_email(kind, facts, sender=user, to=to, target=target),
+                       user=user, password=password, _smtp=_smtp)
     except Exception as exc:  # noqa: BLE001 — report it; the issue is already filed
         print(f"[red-main] EMAIL-FAILED ({kind}): {type(exc).__name__}: {str(exc)[:160]}")
         return False
+    operator = {a.lower() for _, a in getaddresses([to]) if a}
+    if any(str(k).lower() in operator for k in refused):
+        print(f"[red-main] EMAIL-FAILED ({kind}): the server refused the operator's address "
+              "(the alert account's copy may have gone)")
+        return False
+    print(f"[red-main] email sent: {kind}")
+    return True
 
 
 def report_late(gh: GitHub, env: dict, streak: list[dict], ended_by: dict, *,
@@ -890,7 +1098,7 @@ def report_late(gh: GitHub, env: dict, streak: list[dict], ended_by: dict, *,
         f"{target.subject} failed, and a newer run was already green when red-main "
         f"read it (register T-38), so this is reported late and closed at once.\n\n"
         f"Failed runs (as GitHub lists them):\n{runs}\n\n- First red run: {began} "
-        f"(commit `{first['head_sha'][:7]}`)\n- Green again: {ended_by['html_url']}", owner)
+        f"{_commit(target, first['head_sha'], '`')}\n- Green again: {ended_by['html_url']}", owner)
     facts["issue_url"] = issue["html_url"]
     print(f"[red-main] {target.label}: a red streak of {len(streak)} run(s) since "
           f"{began} was never reported; reporting it late")
@@ -898,7 +1106,7 @@ def report_late(gh: GitHub, env: dict, streak: list[dict], ended_by: dict, *,
         print(f"[red-main] {target.label}: the late red email failed; the issue stays open "
               "and nothing more is reported late in this run")
         return False
-    gh.comment(issue["number"], f"Green again at `{ended_by['head_sha'][:7]}`: {ended_by['html_url']}")
+    gh.comment(issue["number"], _green_at(target, ended_by["head_sha"], ended_by["html_url"]))
     gh.close(issue["number"])
     green = {"sha": ended_by["head_sha"], "run_url": ended_by["html_url"], "issue_url": issue["html_url"]}
     return notify("email_green", green, env, target=target, _smtp=_smtp)
@@ -1063,7 +1271,19 @@ def run(gh: GitHub, env: dict, *, event: str, drill: bool = False,
     except HistoryCut as exc:
         runs, cut = exc.runs, exc.what
     unreadable = None
+    rerun_ok = True
+    ambiguous = None
     if target.by_attempt:
+        # a row without its URL gets it back first (the listed row's for its id,
+        # else the link built from the repository and the id), so C1, the
+        # ambiguous check and the incident all read the run by its link
+        urls = {r["id"]: r["html_url"] for r in [*runs, *([trigger] if trigger else [])]
+                if type(r.get("id")) is int and r.get("html_url")}
+        runs, trigger = with_urls(runs, urls, env), (with_urls([trigger], urls, env)[0] if trigger else None)
+        found = reruns(runs, trigger)          # before reconcile_attempt can drop either
+        rerun_ok = report_reruns(gh, env, found, target=target, owner=owner, since=since,
+                                 now=now, _smtp=_smtp)
+        ambiguous = ambiguous_failure(runs, trigger)
         runs, trigger = reconcile_attempt(runs, trigger)
         runs, trigger = by_attempt(runs), (by_attempt([trigger])[0] if trigger else None)
     runs = with_trigger(runs, trigger)
@@ -1094,7 +1314,16 @@ def run(gh: GitHub, env: dict, *, event: str, drill: bool = False,
     # knowable; then the fault path. Each in its own guard: a failure of one
     # never suppresses the other, and the run fails if either did.
     ok = True
-    if state is None:
+    if target.by_attempt and known:
+        # the manual close: handled on every pass, even with no decisive run
+        try:
+            ok = _manual(gh, env, runs, state, issue, issues, cut, since=since, now=now, event=event,
+                         owner=owner, target=target, ambiguous=ambiguous, _smtp=_smtp)
+        except Exception as exc:  # noqa: BLE001 — reported; the fault path still runs
+            print(f"[red-main] {target.label}: the alert itself failed ({type(exc).__name__}: "
+                  f"{str(exc)[:160]})")
+            ok = False
+    elif state is None:
         print(f"[red-main] no decisive {target.workflow} run for {target.label} "
               "yet — nothing to do")
     elif known:
@@ -1112,7 +1341,162 @@ def run(gh: GitHub, env: dict, *, event: str, drill: bool = False,
     except Exception as exc:  # noqa: BLE001
         print(f"[red-main] the history fault could not be handled ({type(exc).__name__})")
         fault_ok = False
-    return 0 if ok and fault_ok and known and unreadable is None else 1
+    return 0 if ok and fault_ok and known and unreadable is None and rerun_ok else 1
+
+
+def reruns(runs: list[dict], trigger: dict | None) -> list[tuple[str, int, str | None]]:
+    """Every run read here, the listed rows AND the completion event, whose
+    `run_attempt` is a whole number above 1, as (run URL, its highest attempt
+    seen, when the run was first created), by URL. Read before
+    reconcile_attempt, which may drop either, and before by_attempt, which
+    moves `created_at`."""
+    seen: dict[str, tuple[int, str | None]] = {}
+    for r in [*runs, *([trigger] if trigger else [])]:
+        a, url = r.get("run_attempt"), r.get("html_url")
+        if type(a) is int and a > 1 and isinstance(url, str) and url:
+            best, created = seen.get(url, (0, None))
+            seen[url] = (max(a, best), created or r.get("created_at"))
+    return [(url, a, created) for url, (a, created) in sorted(seen.items())]
+
+
+RERUN_SENT = "red-main: the C1 email for this re-run was sent."
+RERUN_PENDING_DAYS = 30            # how far back a re-run issue whose email never went is looked for
+
+
+def _sent_record(comment: dict) -> bool:
+    """A delivery record: posted by red-main's own token identity, never
+    edited, and exactly RERUN_SENT (as _record, for the schedules target). A
+    person's look-alike comment, or an edited record, is not one."""
+    return ((comment.get("user") or {}).get("login") == RED_MAIN_LOGIN
+            and comment.get("created_at") is not None
+            and comment.get("updated_at") == comment.get("created_at")
+            and (comment.get("body") or "").strip() == RERUN_SENT)
+
+
+def _by_red_main(issue: dict) -> bool:
+    """Filed by red-main's own token identity: a person's look-alike issue is
+    never trusted."""
+    return (issue.get("user") or {}).get("login") == RED_MAIN_LOGIN
+
+
+def _run_link(env: dict, run_id: str) -> str | None:
+    """The run's link, built from this repository (GitHub's own environment)
+    and the run id: never taken from an issue's text."""
+    repo = env.get("GITHUB_REPOSITORY") or ""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        return None
+    return f"{env.get('GITHUB_SERVER_URL') or 'https://github.com'}/{repo}/actions/runs/{run_id}"
+
+
+def rerun_prefix(target: Target) -> str:
+    return f"A re-run of {target.workflow}, which INFRA.md forbids (C1): run "
+
+
+def rerun_title(target: Target, url: str, attempt: int) -> str:
+    """Neutral: it says nothing of the target's state."""
+    return (f"A re-run of {target.workflow}, which INFRA.md forbids (C1): "
+            f"run {url.rstrip('/').rsplit('/', 1)[-1]}, attempt {attempt}")
+
+
+def report_reruns(gh: GitHub, env: dict, found: list[tuple[str, int, str | None]], *,
+                  target: Target, owner: str, since: datetime, now: datetime,
+                  _smtp=smtplib.SMTP) -> bool:
+    """For a target placed by attempt: each re-run is told once, whether or not
+    the target's own issue is open: its own issue (titled by the run and the
+    attempt, so a later attempt is told again) and one email, which must be
+    delivered (a missing email setup is a failure, as for a drill). The issue
+    is looked up from the run's first creation (or `since`, if earlier), so the
+    same re-run never gets a second issue while the run is listed. The email
+    counts as told only once delivered: red-main's own unedited comment,
+    RERUN_SENT, records it (_sent_record). Every pass also reads this target's
+    re-run issues of the last RERUN_PENDING_DAYS, whatever the run listing
+    holds, and sends the email of any without that record: a re-run seen only
+    in a completion event is still told once email works again. Only issues
+    red-main itself filed count, in both lookups; the sweep's link is built
+    from this repository and the run id in the title, never from the issue's
+    text. False when something could not be read, filed or sent."""
+    ok, seen = True, set()
+    for url, attempt, created in found:
+        title = rerun_title(target, url, attempt)
+        seen.add(title)
+        print(f"[red-main] {target.label}: C1 broken: {url} is at attempt {attempt} (a Re-run)")
+        try:
+            look_from = min(since, _at(created)) if created else since
+        except (TypeError, ValueError, AttributeError):
+            look_from = since
+        try:
+            known = [i for i in gh.issues_since(title, look_from) if _by_red_main(i)]
+            if known:
+                issue = known[0]
+                if _delivered(gh, issue):
+                    continue                     # filed and emailed: told
+                print(f"[red-main] {target.label}: its issue exists but the C1 email was never "
+                      "recorded as sent; sending it now")
+            else:
+                issue = gh.create_issue(
+                    title, f"A run of `{target.workflow}` was re-run: {url} is at attempt {attempt}. "
+                    "INFRA.md's rule C1 forbids Re-run on this workflow: red-main places its runs by "
+                    "attempt and cannot vouch for its issue's state after one. Check the run and the "
+                    f"issue \"{target.title}\" by hand, then close this issue "
+                    "(`scripts/red_main_alert.py`).", owner)
+        except Exception as exc:  # noqa: BLE001 — reported; the run fails
+            print(f"[red-main] {target.label}: the re-run of {url} could not be filed "
+                  f"({type(exc).__name__})")
+            ok = False
+            continue
+        ok = _deliver(gh, env, issue, url, attempt, target=target, _smtp=_smtp) and ok
+    try:
+        pending = gh.issues_titled(rerun_prefix(target), now - timedelta(days=RERUN_PENDING_DAYS))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[red-main] {target.label}: the re-run issues could not be listed "
+              f"({type(exc).__name__}); an undelivered C1 email may wait")
+        return False
+    for issue in pending:
+        title = issue.get("title") or ""
+        if title in seen or not _by_red_main(issue):
+            continue                             # handled above, or not red-main's: never trusted
+        # the WHOLE title, in rerun_title's exact format: a valid-looking tail
+        # after anything else never names the run
+        m = re.fullmatch(re.escape(rerun_prefix(target)) + r"([1-9][0-9]*), attempt ([1-9][0-9]*)", title)
+        url = _run_link(env, m.group(1)) if m else None
+        try:
+            if _delivered(gh, issue):
+                continue
+        except Exception as exc:  # noqa: BLE001
+            print(f"[red-main] {target.label}: the comments of {issue.get('html_url')} could not "
+                  f"be read ({type(exc).__name__})")
+            ok = False
+            continue
+        if m is None or url is None:
+            print(f"[red-main] {target.label}: {issue.get('html_url')}: no run id in its title, or "
+                  "no repository to link it to; its C1 email cannot be sent")
+            ok = False
+            continue
+        print(f"[red-main] {target.label}: {issue.get('html_url')}'s C1 email was never recorded "
+              "as sent; sending it now")
+        ok = _deliver(gh, env, issue, url, int(m.group(2)), target=target, _smtp=_smtp) and ok
+    return ok
+
+
+def _delivered(gh: GitHub, issue: dict) -> bool:
+    return any(_sent_record(c) for c in gh.issue_comments(issue["number"]))
+
+
+def _deliver(gh: GitHub, env: dict, issue: dict, url: str, attempt: int, *, target: Target,
+             _smtp=smtplib.SMTP) -> bool:
+    """Send the C1 email and record its delivery on the issue. False when it
+    was not sent, or sent but not recorded (a later pass then sends it again)."""
+    sent = notify("email_rerun", {"run_url": url, "attempt": attempt,
+                                  "issue_url": issue["html_url"]},
+                  env, required=True, target=target, _smtp=_smtp)
+    if sent:
+        try:
+            gh.comment(issue["number"], RERUN_SENT)
+        except Exception as exc:  # noqa: BLE001 — the next pass sends it again
+            print(f"[red-main] {target.label}: the C1 email was sent but could not be "
+                  f"recorded ({type(exc).__name__}); a later pass sends it again")
+            sent = False
+    return sent
 
 
 def reconcile_attempt(runs: list[dict], trigger: dict | None) -> tuple[list[dict], dict | None]:
@@ -1121,23 +1505,37 @@ def reconcile_attempt(runs: list[dict], trigger: dict | None) -> tuple[list[dict
     and only the newer one may count. The event wins when its `run_attempt`
     is newer or equal (it is GitHub's word as that attempt completed), and
     replaces the row; the listed row wins when its attempt is newer, and the
-    event is dropped. An attempt that is not a whole number counts as unknown,
-    and then the event wins. A trigger matching no listed row is returned as
-    it was, for with_trigger to add."""
+    event is dropped. An attempt that is not a whole number counts as unknown:
+    an event whose attempt is unknown never replaces a listed row with a
+    numeric one (attempt_no: a whole number of at least 1) (that row stays; a failure it would hide is reported apart, by
+    ambiguous_failure); otherwise the event wins. A trigger matching no listed
+    row is returned as it was, for with_trigger to add."""
     if not trigger:
         return runs, trigger
-    same = [r for r in runs if (trigger.get("id") is not None and r.get("id") == trigger.get("id"))
-            or r.get("html_url") == trigger.get("html_url")]
+    same = [r for r in runs if same_run(r, trigger)]
     if not same:
         return runs, trigger
 
-    def attempt(r: dict) -> int | None:
-        a = r.get("run_attempt")
-        return a if type(a) is int else None
+    attempt = attempt_no                     # the one validation: a whole number of at least 1
     newest_listed = max((attempt(r) for r in same if attempt(r) is not None), default=None)
-    if newest_listed is not None and attempt(trigger) is not None and newest_listed > attempt(trigger):
+    if newest_listed is not None and (attempt(trigger) is None or newest_listed > attempt(trigger)):
         return runs, None
     return [r for r in runs if not any(r is x for x in same)] + [dict(same[0], **trigger)], None
+
+
+def same_run(a: dict, b: dict) -> bool:
+    """One run: the same whole-number id, or the same non-empty URL (two rows
+    that both lack one are never the same run for that)."""
+    return ((type(a.get("id")) is int and a.get("id") == b.get("id"))
+            or (bool(a.get("html_url")) and a.get("html_url") == b.get("html_url")))
+
+
+def with_urls(runs: list[dict], urls: dict, env: dict) -> list[dict]:
+    """A run left without its URL (the completion event carries none and won the
+    reconciliation) gets it back for the incident: the listed row's for the same
+    id, else the link built from this repository and the id."""
+    return [r if r.get("html_url") or type(r.get("id")) is not int else
+            dict(r, html_url=urls.get(r["id"]) or _run_link(env, str(r["id"]))) for r in runs]
 
 
 def by_attempt(runs: list[dict]) -> list[dict]:
@@ -1146,13 +1544,399 @@ def by_attempt(runs: list[dict]) -> list[dict]:
     by it. Every later step (the state, the streaks, the dates in the emails)
     then reads the attempt's time."""
     def when(r: dict) -> str:
-        try:
-            _at(r["run_started_at"])
+        if trusted_start(r) is not None:     # the one validation: readable, with a zone
             return r["run_started_at"]
-        except (KeyError, TypeError, ValueError, AttributeError):
-            return r.get("created_at")       # no readable attempt start: where it was created
+        return r.get("created_at")           # no readable attempt start: where it was created
     moved = [dict(r, created_at=when(r)) for r in runs]
     return sorted(moved, key=lambda r: _at(r["created_at"]), reverse=True)
+
+
+# --- targets placed by attempt: the manual close ---------------------------
+# For the kicker and the token-route check red-main never closes the issue and
+# never sends the green email: a person checks a green run and closes it. What
+# red-main does instead: each pass writes every red run it must report into ONE
+# batch (one create, or one body edit of the open issue, its "incident"), with a
+# red-pending line of delivery keys; the red email for those keys is retried on
+# every pass until red-main's own comment records it delivered; a counted green
+# later than the latest reported red sends one check-and-close request; a red
+# after that request is reported at once; and the daily schedule sends one
+# reminder while the incident is open.
+
+RED_PENDING = re.compile(r"<!-- red-main red-pending: ([^<>]*?) -->")
+RED_AGAIN = re.compile(r"<!-- red-main red-again: ([^<>]*?) -->")
+UNPLACED = "red-main cannot place this failure: its attempt is unreadable"
+RED_SENT_HEAD = "red-main: the red email was sent for "
+_CHECK = re.compile(r"red-main: check-and-close (pending|sent) for green (\S+) "
+                    r"\(attempt ([1-9][0-9]*|unknown)\) started (\S+)\.")
+_RED_LINE = re.compile(r"^- (?:Latest failing run: )?(https?://[^\s()<>`'\"]+)(.*)$", re.M)
+_RED_TAG = re.compile(r" \(attempt (?:[1-9][0-9]*|unknown), (?:failure|timed_out|startup_failure), "
+                      r"([^,)\s]+)[,)]")
+MANUAL_NOTE = ("For this target red-main never closes this issue: a person checks a green run on main "
+               "and closes it (a green run that counts sends a check-and-close request). Commented "
+               "once a day while it is open (`scripts/red_main_alert.py`).")
+
+
+class Check(NamedTuple):
+    """A check-and-close record: red-main's own comment, pending or sent."""
+    kind: str
+    url: str
+    attempt: str
+    start: datetime
+
+
+def trusted_start(run: dict) -> datetime | None:
+    """The run's latest attempt start (`run_started_at`), when it reads with a zone."""
+    try:
+        t = _at(run["run_started_at"])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    return t if t.tzinfo is not None else None
+
+
+def started_after(run: dict, when: datetime) -> bool:
+    """Did the run's latest attempt start after `when`? By its start; when that
+    cannot be read, by its creation, which no attempt starts before (so a
+    creation after `when` proves it). Neither readable: not shown."""
+    t = trusted_start(run)
+    if t is not None:
+        return t > when
+    try:
+        created = _at(run["created_at"])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+    return created.tzinfo is not None and created > when
+
+
+def run_key(run: dict, *, unknown: bool = False) -> str:
+    """The delivery key: `<id>@<attempt>`, or `<id>@unknown` when the attempt
+    cannot be read, so a record for attempt 1 never pays for attempt 2."""
+    rid = run.get("id")
+    ident = str(rid) if type(rid) is int else (run.get("html_url") or "?")
+    a = None if unknown else attempt_no(run)
+    return f"{ident}@{a if a is not None else 'unknown'}"
+
+
+def red_line(target: Target, run: dict, *, ambiguous: bool = False) -> str:
+    """A failed-run line of the body: the run, tagged by its attempt, its
+    conclusion and its start (the reported red that M.6 compares with)."""
+    if ambiguous:
+        return (f"{run.get('html_url') or 'a run with no link'} (attempt unknown, {run.get('conclusion')}, "
+                f"event) — {UNPLACED}")
+    a, start = attempt_no(run), trusted_start(run)
+    return (f"{run['html_url']} (attempt {a if a is not None else 'unknown'}, {run.get('conclusion')}, "
+            f"{start.isoformat() if start else 'start unknown'}) {_commit(target, run.get('head_sha', ''), '`')}")
+
+
+def pending_keys(body: str) -> set[str]:
+    return {k for m in RED_PENDING.finditer(body or "") for k in m.group(1).split()}
+
+
+def _own(comment: dict) -> bool:
+    """Posted by red-main's own token identity and never edited."""
+    return ((comment.get("user") or {}).get("login") == RED_MAIN_LOGIN
+            and comment.get("created_at") is not None
+            and comment.get("updated_at") == comment.get("created_at"))
+
+
+def red_sent_keys(comments: list[dict]) -> set[str]:
+    """The keys red-main's own unedited RED_SENT records name."""
+    out = set()
+    for c in comments:
+        body = (c.get("body") or "").strip()
+        if _own(c) and body.startswith(RED_SENT_HEAD) and body.endswith("."):
+            keys = body[len(RED_SENT_HEAD):-1].split(" ")
+            if keys and all(keys):
+                out |= set(keys)
+    return out
+
+
+def check_records(comments: list[dict]) -> list[Check]:
+    out = []
+    for c in comments:
+        m = _CHECK.fullmatch((c.get("body") or "").strip()) if _own(c) else None
+        if m is None:
+            continue
+        try:
+            start = datetime.fromisoformat(m.group(4))
+        except ValueError:
+            continue
+        if start.tzinfo is not None:
+            out.append(Check(m.group(1), m.group(2), m.group(3), start))
+    return out
+
+
+def _unresolved(records: list[Check]) -> list[Check]:
+    sent = {(r.url, r.attempt, r.start) for r in records if r.kind == "sent"}
+    return [r for r in records if r.kind == "pending" and (r.url, r.attempt, r.start) not in sent]
+
+
+def prompted_start(records: list[Check]) -> datetime | None:
+    """The start in the latest prompt record: a CHECK_SENT, or a CHECK_PENDING
+    whose delivery is not resolved, whichever is later."""
+    return max([r.start for r in records if r.kind == "sent"] + [r.start for r in _unresolved(records)],
+               default=None)
+
+
+def latest_reported_red(body: str) -> tuple[datetime, str] | None:
+    """(start, URL) of the latest run named in the body's failed-run lines;
+    None when there is none or any one's start cannot be read (a legacy body,
+    an ambiguous failure): then no green can be compared with it."""
+    if UNPLACED in (body or ""):         # an unplaceable failure, with a link or without
+        return None
+    best = None
+    for m in _RED_LINE.finditer(body or ""):
+        tag = _RED_TAG.match(m.group(2))
+        try:
+            start = datetime.fromisoformat(tag.group(1)) if tag else None
+        except ValueError:
+            start = None
+        if start is None or start.tzinfo is None:
+            return None
+        if best is None or start > best[0]:
+            best = (start, m.group(1))
+    return best
+
+
+def check_text(kind: str, run: dict) -> str:
+    a = attempt_no(run)
+    return (f"red-main: check-and-close {kind} for green {run['html_url']} "
+            f"(attempt {a if a is not None else 'unknown'}) started {trusted_start(run).isoformat()}.")
+
+
+def ambiguous_failure(runs: list[dict], trigger: dict | None) -> dict | None:
+    """A failure that reconcile_attempt would drop: the event says failure but
+    its attempt cannot be read, and a listed row of the same run, with a
+    numeric attempt, is not red. Returned (with the listed URL when the event
+    has none) to be reported as a failure red-main cannot place."""
+    if not trigger or trigger.get("conclusion") not in RED or attempt_no(trigger) is not None:
+        return None
+    same = [r for r in runs if same_run(r, trigger)]
+    numeric = [r for r in same if attempt_no(r) is not None]
+    if not numeric or max(numeric, key=attempt_no).get("conclusion") in RED:
+        return None
+    return dict(trigger, html_url=trigger.get("html_url") or numeric[0].get("html_url"),
+                id=trigger.get("id", numeric[0].get("id")))
+
+
+BATCH_HEAD = "red-main: the issue body could not be updated, so this batch is recorded here instead."
+
+
+def batch_records(comments: list[dict]) -> str:
+    """The batches red-main recorded in its own unedited comments when the body
+    edit failed: read with the body, they name runs, owe keys and hold requests
+    exactly as body lines do."""
+    return "\n".join(c["body"] for c in comments if _own(c) and (c.get("body") or "").startswith(BATCH_HEAD))
+
+
+def _view(issue: dict, extra: str) -> dict:
+    """The incident as read: its body, then its batch records."""
+    return dict(issue, body=f"{issue.get('body') or ''}\n{extra}") if extra else issue
+
+
+def _manual(gh: GitHub, env: dict, runs: list[dict], state: dict | None, issue: dict | None,
+            issues: list[dict], cut: str | None, *, since: datetime, now: datetime, event: str,
+            owner: str, target: Target, ambiguous: dict | None = None, _smtp=smtplib.SMTP) -> bool:
+    """The alert of a target placed by attempt (see above). False when a write,
+    a record or a required email failed: the next pass does it again."""
+    ok = True
+    was_open = issue is not None
+    comments = gh.issue_comments(issue["number"]) if was_open else []
+    sent, records = red_sent_keys(comments), check_records(comments)
+    prompted = prompted_start(records)
+    extra = batch_records(comments)          # batches whose body edit failed, recorded in comments
+    if was_open:
+        issues = [i for i in issues if i.get("number") != issue.get("number")] + [_view(issue, extra)]
+    # Every other issue of red-main's own (closed incidents) is read once: its
+    # check records bound its open time, and its batch records name runs as its
+    # body does. A person's issue is never read; an unreadable one is UNREAD.
+    bounds: dict = {}
+    read = []
+    for i in issues:
+        n = i.get("number")
+        if (was_open and n == issue.get("number")) or n is None or not _by_red_main(i):
+            read.append(i)
+            continue
+        try:
+            got = gh.issue_comments(n)
+        except Exception as exc:  # noqa: BLE001 — told twice rather than never
+            print(f"[red-main] {target.label}: the comments of issue {n} could not be read "
+                  f"({type(exc).__name__}); its open time covers no red by overlap")
+            bounds[n] = UNREAD
+            read.append(i)
+            continue
+        bounds[n] = prompted_start(check_records(got))
+        read.append(_view(i, batch_records(got)))
+    issues = read
+    maps = [named_attempts(i.get("body") or "") for i in issues]
+    told = lambda r: any(named_at(r, n) for n in maps)        # noqa: E731
+    fresh = [r for r in reversed(runs) if prompted is not None and r.get("conclusion") in RED
+             and started_after(r, prompted)]
+    def boundary(i: dict):
+        """The issue's latest check record start (the incident's from this
+        pass's read, another of red-main's from the read above), or UNREAD."""
+        n = i.get("number")
+        if was_open and n == issue.get("number"):
+            return prompted
+        return bounds.get(n)
+    batch: dict[str, tuple[dict, bool]] = {}                  # key -> (run, ambiguous), oldest first
+    for streak, _ in ([] if cut else missed_streaks(runs, issues, since, by_attempt=True, boundary=boundary)):
+        batch.update((run_key(r), (r, False)) for r in reversed(streak) if not told(r))
+    batch.update((run_key(r), (r, False)) for r in fresh if not told(r))
+    if ambiguous and not told(ambiguous):
+        batch[run_key(ambiguous, unknown=True)] = (ambiguous, True)
+    red = bool(state and state["red"])
+    opening = "open" in decide(red=red, issue_open=was_open, event=event, manual=True)
+    keys = ([run_key(state["latest"])] if opening else []) + list(batch)
+    lines = "\n".join(f"- {red_line(target, r, ambiguous=amb)}" for r, amb in batch.values())
+    fresh_keys = {run_key(r) for r in fresh}
+    again_keys = [k for k, (_, amb) in batch.items() if amb or k in fresh_keys]
+    pending = f"<!-- red-main red-pending: {' '.join(dict.fromkeys(keys))} -->" + (
+        f"\n<!-- red-main red-again: {' '.join(again_keys)} -->" if again_keys else "")
+    print(f"[red-main] {target.label} is {'RED' if red else 'green' if state else 'undecided'}; "
+          f"incident {'open' if was_open else 'none'}; event {event}; {len(batch)} run(s) to report"
+          + ("; opening" if opening else ""))
+    try:
+        if not was_open and (opening or batch):
+            head = f"{target.subject} failed, and red-main had not reported it."
+            if opening:
+                latest, first = state["latest"], state["first_red"]
+                oldest = next((r for r in reversed(runs) if r.get("conclusion") in DECISIVE), None)
+                head = (f"{target.subject} is failing.\n\n- Latest failing run: {red_line(target, latest)}\n"
+                        f"- First red run: {first['created_at']}{' or earlier' if first is oldest else ''} "
+                        f"{_commit(target, first['head_sha'], '`')}")
+            body = head + (f"\n\nRed runs not reported before (oldest first):\n{lines}"
+                           if batch else "") + f"\n\n{MANUAL_NOTE}\n{pending}"
+            issue = dict(gh.create_issue(target.title, body, owner), body=body)   # what was written
+        elif was_open and batch:
+            body = (f"{issue.get('body') or ''}\n\nReported by red-main at {now:%Y-%m-%dT%H:%M:%SZ} "
+                    f"(oldest first):\n{lines}\n{pending}")
+            try:
+                gh.edit_body(issue["number"], body)
+                issue["body"] = body
+            except Exception as exc:  # noqa: BLE001 — recorded in a comment instead, if that can be
+                print(f"[red-main] {target.label}: the issue body could not be updated "
+                      f"({type(exc).__name__}); recording the batch in a comment")
+                ok = False
+                record = f"{BATCH_HEAD}\n{lines}\n{pending}"
+                gh.comment(issue["number"], record)
+                extra += "\n" + record
+    except Exception as exc:  # noqa: BLE001 — nothing recorded: the next pass writes the batch again
+        print(f"[red-main] {target.label}: the batch could not be written ({type(exc).__name__}); "
+              "the next pass writes it again")
+        ok = False
+    if issue is None:
+        return ok
+    reds_told = ok                       # the batch is written (or empty), and below: every owed key delivered
+    issue = _view(issue, extra)          # read from here on: the body and the batch records
+    known_runs = {run_key(r): r for r in runs}
+    known_runs.update((k, r) for k, (r, _) in batch.items())
+    owed = pending_keys(issue.get("body")) - sent
+    if owed:
+        again = ({run_key(r) for r in fresh} | {k for k in owed if k.endswith("@unknown")}
+                 | {k for m in RED_AGAIN.finditer(issue.get("body") or "") for k in m.group(1).split()})
+        kind = "email_red" if not sent else "email_red_again" if owed & again else "email_red_more"
+        listed = sorted(owed, key=lambda k: (k not in known_runs, (known_runs[k].get("created_at") or "")
+                                             if k in known_runs else k))
+        newest = max((known_runs[k] for k in owed if k in known_runs),
+                     key=lambda r: r.get("created_at") or "", default={})
+        facts = {"sha": newest.get("head_sha", ""), "issue_url": issue["html_url"],
+                 "runs": "\n".join(f"  {known_runs[k]['html_url']} (attempt {k.rsplit('@', 1)[1]})"
+                                   if k in known_runs else f"  run {k}" for k in listed)}
+        if opening and kind == "email_red":
+            facts.update(first_red_at=state["first_red"]["created_at"], first_red_sha=state["first_red"]["head_sha"])
+        if notify(kind, facts, env, required=True, target=target, _smtp=_smtp):
+            try:
+                gh.comment(issue["number"], f"{RED_SENT_HEAD}{' '.join(sorted(owed))}.")
+            except Exception as exc:  # noqa: BLE001 — the next pass sends it again
+                print(f"[red-main] {target.label}: the red email was sent but could not be recorded "
+                      f"({type(exc).__name__}); a later pass sends it again")
+                ok = reds_told = False
+        else:
+            ok = reds_told = False
+    # ORDER: no check-and-close request while a red of this pass is unwritten or
+    # undelivered. A request moves the freshness boundary: sent first, it would
+    # make that red stale (covered by overlap, or told as "more" not "again").
+    reported = latest_reported_red(issue.get("body"))
+    green = state["latest"] if state and not state["red"] else None
+    if not reds_told and green is not None:
+        print(f"[red-main] {target.label}: no check-and-close request in this pass: a red is not "
+              "yet written or delivered")
+    elif green is not None and reported and (start := trusted_start(green)) and start > reported[0] \
+            and not any(r.kind == "sent" and r.start > reported[0] for r in records):
+        ok = _prompt(gh, env, issue, green, reported[1], records, target=target, _smtp=_smtp) and ok
+    if was_open and event == "schedule":
+        ok = _remind(gh, env, issue, state, records, now=now, target=target, reds_told=reds_told,
+                     _smtp=_smtp) and ok
+    return ok
+
+
+def _prompt(gh: GitHub, env: dict, issue: dict, green: dict, red_url: str, records: list[Check], *,
+            target: Target, _smtp=smtplib.SMTP) -> bool:
+    """The check-and-close request: CHECK_PENDING first (the boundary is
+    recorded before any email), then the email (required), then CHECK_SENT,
+    only once the operator's address was accepted."""
+    rec = Check("pending", green["html_url"], str(attempt_no(green) or "unknown"), trusted_start(green))
+    if rec not in records:
+        try:
+            gh.comment(issue["number"], check_text("pending", green))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[red-main] {target.label}: the check-and-close request could not be recorded "
+                  f"({type(exc).__name__}); nothing is sent")
+            return False
+        records.append(rec)
+    facts = {"run_url": green["html_url"], "attempt": rec.attempt, "started": rec.start.isoformat(),
+             "red_url": red_url, "issue_url": issue["html_url"], "sha": green.get("head_sha", "")}
+    if not notify("email_check_and_close", facts, env, required=True, target=target, _smtp=_smtp):
+        return False
+    try:
+        gh.comment(issue["number"], check_text("sent", green))
+    except Exception as exc:  # noqa: BLE001 — the next pass sends it again
+        print(f"[red-main] {target.label}: the check-and-close email was sent but could not be "
+              f"recorded ({type(exc).__name__})")
+        return False
+    records.append(rec._replace(kind="sent"))
+    return True
+
+
+def _remind(gh: GitHub, env: dict, issue: dict, state: dict | None, records: list[Check], *,
+            now: datetime, target: Target, reds_told: bool = True, _smtp=smtplib.SMTP) -> bool:
+    """Exactly one daily comment and email while the incident is open: still
+    red; awaiting a person's close in a delivered, current prompted episode;
+    or still open, with the reason."""
+    facts = {"issue_url": issue["html_url"], "days": days_red(issue.get("created_at") or now.isoformat(), now)}
+    if state and state["red"]:
+        latest, first = state["latest"], state["first_red"]
+        facts.update(run_url=latest["html_url"], sha=latest.get("head_sha", ""),
+                     first_red_at=first["created_at"], failed_runs=state["failed_runs"],
+                     days=days_red(first["created_at"], now))
+        gh.comment(issue["number"], f"Still red — day {facts['days']}, {facts['failed_runs']} failed "
+                                    f"runs. Latest: {facts['run_url']}")
+        return notify("email_still_red", facts, env, target=target, _smtp=_smtp)
+    reported = latest_reported_red(issue.get("body"))
+    sent = [r for r in records if r.kind == "sent"]
+    last = max(sent, key=lambda r: r.start, default=None)
+    later_pending = [r for r in _unresolved(records) if last is None or r.start > last.start]
+    green = state["latest"] if state else None            # a decisive green (red returned above)
+    if reds_told and green is not None and last is not None and not later_pending and reported \
+            and reported[0] < last.start:
+        facts.update(run_url=last.url, attempt=last.attempt, started=last.start.isoformat())
+        gh.comment(issue["number"], f"Still open, awaiting a person's check and close: green {last.url} "
+                                    f"(attempt {last.attempt}) started {facts['started']}.")
+        return notify("email_still_awaiting_close", facts, env, target=target, _smtp=_smtp)
+    start = trusted_start(green) if green is not None else None
+    facts["reason"] = (
+        "no decisive run was read" if state is None else
+        "a red run is not yet written to this issue or its email not yet delivered; it is tried "
+        "again" if not reds_told else
+        "a check-and-close request is not yet recorded as delivered; it is sent again" if later_pending else
+        "the issue names no failed run red-main can read" if not _RED_LINE.search(issue.get("body") or "") else
+        "a reported red run's start cannot be read, so no green run can be compared with it"
+        if reported is None else
+        "a green run is later than the latest reported red, but its check-and-close request is not "
+        "yet recorded; it is tried again" if start is not None and start > reported[0] else
+        "no counted green run with a readable start is later than the latest reported red")
+    gh.comment(issue["number"], f"Still open, and it needs a person: {facts['reason']}.")
+    return notify("email_still_open", facts, env, target=target, _smtp=_smtp)
 
 
 def _ordinary(gh: GitHub, env: dict, runs: list[dict], state: dict, issue: dict | None,
@@ -1190,7 +1974,7 @@ def _ordinary(gh: GitHub, env: dict, runs: list[dict], state: dict, issue: dict 
             issue = gh.create_issue(
                 target.title,
                 f"{target.subject} is failing.\n\n- Latest failing run: {facts['run_url']}\n"
-                f"- First red run: {facts['first_red_at']} (commit `{first['head_sha'][:7]}`)\n\n"
+                f"- First red run: {facts['first_red_at']} {_commit(target, first['head_sha'], '`')}\n\n"
                 "This issue is commented once a day while it stays red and closes "
                 "itself when it is green again (`scripts/red_main_alert.py`).", owner)
         elif action == "comment":
@@ -1198,8 +1982,7 @@ def _ordinary(gh: GitHub, env: dict, runs: list[dict], state: dict, issue: dict 
                        f"Still red — day {facts['days']}, {facts['failed_runs']} failed "
                        f"runs. Latest: {facts['run_url']}")
         elif action == "close":
-            gh.comment(issue["number"], f"Green again at `{facts['sha'][:7]}`: "
-                                        f"{facts['run_url']}")
+            gh.comment(issue["number"], _green_at(target, facts["sha"], facts["run_url"]))
             gh.close(issue["number"])
         else:
             facts["issue_url"] = issue["html_url"]
@@ -1352,7 +2135,7 @@ def triggering_run(env: dict, target: Target, watch_repo: str | None) -> dict | 
     if not same_repo or not str(wr.get("path", "")).endswith(f"/{target.workflow}"):
         return None
     got = {k: wr.get(k) for k in ("id", "conclusion", "created_at", "head_sha", "html_url")}
-    for k in ("run_started_at", "run_attempt"):   # the kicker's runs are judged by them
+    for k in ("run_started_at", "run_attempt"):   # targets placed by attempt are judged by them
         if k in wr:
             got[k] = wr[k]
     return got

@@ -241,7 +241,7 @@ def test_threshold_is_the_longest_slot_interval_plus_sixteen_hours():
 def test_the_real_scheduled_workflows_are_read_with_the_approved_thresholds():
     """Every scheduled workflow on this repository's main is understood, and
     the thresholds are the ones approved: 40 h daily, 32 h ercot, 34 h
-    mirror-freshness, 33.6 h jp, 22 h main-push-provenance (every 6 h). A new scheduled workflow is watched with no
+    mirror-freshness, 33.6 h jp, 22 h main-push-provenance (every 6 h), 40 h token-route-freshness. A new scheduled workflow is watched with no
     list to update; a new cron shape fails here first."""
     private_file(".github/workflows/red-main.yml")
     got = {w.key: w for w in rma.scheduled_workflows(ROOT, "ArturoQuintana/talea")}
@@ -249,7 +249,7 @@ def test_the_real_scheduled_workflows_are_read_with_the_approved_thresholds():
     hours = {k: rma.threshold(w.slots).total_seconds() / 3600 for k, w in got.items()}
     assert hours == {"ercot.yml": 32, "jp.yml": pytest.approx(33.6), "liveness.yml": 40,
                      "main-push-provenance.yml": 22, "mirror-freshness.yml": 34, "receipt-push-times.yml": 40, "red-main.yml": 40,
-                     "stamp-margin.yml": 40, "write-gap.yml": 40,
+                     "stamp-margin.yml": 40, "token-route-freshness.yml": 40, "write-gap.yml": 40,
                      "verify.yml (on ArturoQuintana/talea)": 40}
     assert "ci.yml" not in got
 
@@ -742,11 +742,15 @@ def test_reported_red_is_exit_zero_on_every_ordinary_target():
             return None
         def issues_since(self, title, since):
             return []
+        def issues_titled(self, prefix, since):    # no pending re-run notice (C1)
+            return []
         def create_issue(self, title, body, owner, labels=None):
             self.made = {"number": 1, "html_url": "https://example.test/issues/1"}
             return self.made
         def fault_issues(self):
             return []
+        def comment(self, number, body):           # the red email's delivery record (manual close)
+            pass
     for key, target in rma.TARGETS.items():
         if target is rma.SCHEDULES:
             continue

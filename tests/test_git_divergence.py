@@ -372,7 +372,7 @@ PINNED = {
     # the one job `test`: the append-only check, the suite, the ledger re-derivation
     "ci.yml": {"sha256": "0a750ba3ff2ff94d554b54640709620f8ce4d6ed78bfc191de205503f57f387c", "writes": None},
     # WRITER: ERCOT's ladder; commits and pushes Data/ercot
-    "ercot.yml": {"sha256": "0c8c0becebe762daf3162a0a72aa9de43fd73b0672b0bd80ac4d294c2a11579c", "writes": "ercot"},
+    "ercot.yml": {"sha256": "04cbebc22cc5d7d92711fe48ffd9bb17090c78d43c2174cb87b577868742b508", "writes": "ercot"},
     # read-only: starts jp.yml on the server's evening push when JP's next receipt is missing (D-44)
     "jp-kicker.yml": {"sha256": "b038c666f4ea7f62a09556d6e18e58e0773b3cf79359848a9a953ca91db4cdf8", "writes": None},
     # WRITER: JP's ladder; commits and pushes Data/jp
@@ -386,9 +386,11 @@ PINNED = {
     # read-only: when each receipt reached GitHub, against its deadline (register T-35)
     "receipt-push-times.yml": {"sha256": "163041dfab1ed9da37ed528941072195074069a2dd9d04856f969ee41de0ae9e", "writes": None},
     # read-only on the repository: the red-main alert (issues and email)
-    "red-main.yml": {"sha256": "f8f8e9c6a2a8b8e282e8aebaedd61ab3361ccc073b402166d210f78ff18a9c14", "writes": None},
+    "red-main.yml": {"sha256": "fa78d471dc938586b5c30cea8470b2eaacdbea48e28bde50297a06eadb891a6b", "writes": None},
     # read-only: D-36's trigger T2, a receipt stamped within 60 s of its deadline (register T-41)
     "stamp-margin.yml": {"sha256": "3d404f38929485c1f74cdb60755698ee91ba7b7f1a0b50154c4c7b104e1d56d8", "writes": None},
+    # read-only: the weekly token-route refresh of Data/esios_prices.json still reaches main
+    "token-route-freshness.yml": {"sha256": "01e54268a0709ea7ddf3c82eb3985443f6f30c91229b9af1bdb5ddbe4e44e16a", "writes": None},
     # read-only: D-36's trigger T1, a write gap of 100 ms or more (register T-41)
     "write-gap.yml": {"sha256": "be34e6da2d6bdd5e381a931bafb34c92e27c09ad69665d94c672470897141ae7", "writes": None},
 }
@@ -737,19 +739,32 @@ def test_actions_writer_fails_when_every_push_is_refused(tmp_path, workflow):
     assert not _delivered(tmp_path, origin, slug, r)
 
 
-# ---- jp.yml's dead-man ping (ops sheet S13) ----------------------------------
+# ---- each writer's dead-man ping (jp.yml: ops sheet S13; ercot.yml: S14) ------
 # The ping goes only after a push that landed a commit adding the PRIMARY's
-# receipt (persistence, version 1) for the next JP day, the Tokyo date after
-# today's. Fixture receipts carry a target, a strategy and a version, nothing
-# else; the ping URL is a placeholder.
+# receipt (persistence, version 1) for the market's next day: the Tokyo date
+# after today's for JP, the Chicago date after today's for ERCOT. Fixture
+# receipts carry a target, a strategy and a version, nothing else; the ping
+# URL is a placeholder.
 
 PING_URL = "https://hc.example/ping/placeholder-check"
+DEAD_MAN = {
+    "jp.yml": {"slug": "jp", "zone": "Asia/Tokyo", "word": "JP",
+               "secret": "JP_HEARTBEAT_URL", "bound": "JP_PING_BOUND_S", "sheet": "S13"},
+    "ercot.yml": {"slug": "ercot", "zone": "America/Chicago", "word": "ERCOT",
+                  "secret": "ERCOT_HEARTBEAT_URL", "bound": "ERCOT_PING_BOUND_S", "sheet": "S14"},
+}
+DM_WRITERS = sorted(DEAD_MAN)
 
 
-def _tokyo_next_day() -> str:
+def test_every_writer_has_a_dead_man():
+    assert sorted(DEAD_MAN) == sorted(WRITER_WORKFLOWS)
+    assert all(DEAD_MAN[w]["slug"] == WRITER_WORKFLOWS[w] for w in DEAD_MAN)
+
+
+def _next_day(writer: str) -> str:
     from datetime import datetime, timedelta
     from zoneinfo import ZoneInfo
-    return (datetime.now(ZoneInfo("Asia/Tokyo")) + timedelta(days=1)).date().isoformat()
+    return (datetime.now(ZoneInfo(DEAD_MAN[writer]["zone"])) + timedelta(days=1)).date().isoformat()
 
 
 PRIMARY = "battery-2h2h-persistence"
@@ -760,56 +775,64 @@ def _receipt(target: str, strategy: str = PRIMARY, version: str = "1") -> str:
                        "strategy_version": version}) + "\n"
 
 
-def _jp_commit(tmp_path: Path, output: dict, *, refuse: bool = False):
-    """Run jp.yml's commit step with a GITHUB_OUTPUT file, as Actions gives it.
-    Returns (result, what the step wrote to GITHUB_OUTPUT, the day it was run
-    for). Retried once if the Tokyo date turned over during the run."""
+def _slugged(output: dict, writer: str) -> dict:
+    slug = DEAD_MAN[writer]["slug"]
+    return {k.format(slug=slug): v.replace(b"{slug}", slug.encode()) for k, v in output.items()}
+
+
+def _dm_commit(tmp_path: Path, output: dict, writer: str, *, refuse: bool = False):
+    """Run the writer's commit step with a GITHUB_OUTPUT file, as Actions gives
+    it. Returns (result, what the step wrote to GITHUB_OUTPUT, origin, base).
+    Retried once if the market's date turned over during the run."""
     for attempt in range(2):
         base = tmp_path / f"run{attempt}"
         base.mkdir()
-        day = _tokyo_next_day()
+        day = _next_day(writer)
         out = {rel: data.replace(b"{day}", day.encode()) for rel, data in output.items()}
-        origin, runner = _runner(base, "jp", server_changes_lock=False, output=out)
+        origin, runner = _runner(base, DEAD_MAN[writer]["slug"], server_changes_lock=False, output=out)
         if refuse:
             _hook(origin / "hooks" / "pre-receive", "echo 'refused by origin' >&2\nexit 1\n")
         gh_out = base / "github_output"
         gh_out.write_text("")
-        step = _step("jp.yml", "Commit & push")
+        step = _step(writer, "Commit & push")
         r = subprocess.run([*conftest.github_shell(step), "sleep() { :; }\n" + step["run"]],
                            cwd=runner, capture_output=True, text=True, timeout=120,
                            env={**os.environ, "GITHUB_OUTPUT": str(gh_out)})
-        if _tokyo_next_day() == day:
+        if _next_day(writer) == day:
             return r, gh_out.read_text(), origin, base
-    pytest.fail("the Tokyo date changed during both attempts")
+    pytest.fail("the market's date changed during both attempts")
 
 
 NEXT_DAY_PASS = {**FULL_PASS, "Data/{slug}/receipts.jsonl": b"{slug}-1\n" + _receipt("{day}").encode()}
 
 
+@pytest.mark.parametrize("writer", DM_WRITERS)
 @pytest.mark.parametrize("size", ["one line", "all four strategies", "a diff larger than a pipe buffer"])
-def test_jp_commit_step_reports_a_pushed_receipt_for_the_next_day(tmp_path, size):
+def test_commit_step_reports_a_pushed_receipt_for_the_next_day(tmp_path, size, writer):
     """The large case puts the next day's line first and 20,000 other lines after
     it: a `grep -q` in the pipe would exit at the match, git diff would die of
     SIGPIPE, and pipefail would turn the match into a miss."""
-    out = {k.format(slug="jp"): v.replace(b"{slug}", b"jp") for k, v in NEXT_DAY_PASS.items()}
-    rel = "Data/jp/receipts.jsonl"
+    slug, word = DEAD_MAN[writer]["slug"], DEAD_MAN[writer]["word"]
+    out = _slugged(NEXT_DAY_PASS, writer)
+    rel = f"Data/{slug}/receipts.jsonl"
     if size == "all four strategies":        # the tick's own shape: the shadows around the primary
-        out[rel] = b"jp-1\n" + "".join(_receipt("{day}", s) for s in (
+        out[rel] = f"{slug}-1\n".encode() + "".join(_receipt("{day}", s) for s in (
             "battery-2h2h-climatology", PRIMARY, "battery-2h2h-rankblend",
             "battery-2h2h-weekly")).encode()
     elif size != "one line":
         out[rel] += "".join(_receipt("2000-01-01") for _ in range(20000)).encode()
-    r, gh_out, origin, base = _jp_commit(tmp_path, out)
+    r, gh_out, origin, base = _dm_commit(tmp_path, out, writer)
     assert r.returncode == 0, r.stdout + r.stderr
     assert gh_out == "receipt_pushed=true\n"
-    assert "pushed the receipt for JP day" in r.stdout
-    assert '"target"' in _on_origin(base, origin, "Data/jp/receipts.jsonl"), "and it is on origin"
+    assert f"pushed the receipt for {word} day" in r.stdout
+    assert '"target"' in _on_origin(base, origin, rel), "and it is on origin"
 
 
+@pytest.mark.parametrize("writer", DM_WRITERS)
 @pytest.mark.parametrize("case", ["settles only", "another day's receipt", "nothing written",
                                   "a removed line only", "push refused",
                                   "shadows only, primary missing", "the primary at version 2"])
-def test_jp_commit_step_reports_nothing_otherwise(tmp_path, case):
+def test_commit_step_reports_nothing_otherwise(tmp_path, case, writer):
     """No ping: a settle-only pass; a receipt for a day other than the next one;
     the next day's lines of three shadows with no primary line (each strategy
     skips on its own when its basis is missing, so this happens on a night of
@@ -817,58 +840,61 @@ def test_jp_commit_step_reports_nothing_otherwise(tmp_path, case):
     a pass that wrote nothing; a commit whose receipts diff only REMOVES a line
     for the next day (the step must read added lines only); a push that never
     lands (the receipt is committed on the runner but not on origin)."""
-    slug_out = lambda d: {k.format(slug="jp"): v.replace(b"{slug}", b"jp") for k, v in d.items()}
+    slug, word = DEAD_MAN[writer]["slug"], DEAD_MAN[writer]["word"]
     refuse = False
     if case == "settles only":
-        output = slug_out(SETTLES_ONLY)
+        output = _slugged(SETTLES_ONLY, writer)
     elif case == "another day's receipt":
-        output = slug_out({**FULL_PASS, "Data/{slug}/receipts.jsonl":
-                           b"{slug}-1\n" + _receipt("2000-01-01").encode()})
+        output = _slugged({**FULL_PASS, "Data/{slug}/receipts.jsonl":
+                           b"{slug}-1\n" + _receipt("2000-01-01").encode()}, writer)
     elif case == "nothing written":
         output = {}
     elif case == "shadows only, primary missing":
         lines = "".join(_receipt("{day}", s) for s in (
             "battery-2h2h-climatology", "battery-2h2h-rankblend", "battery-2h2h-weekly"))
-        output = slug_out({**FULL_PASS, "Data/{slug}/receipts.jsonl": b"{slug}-1\n" + lines.encode()})
+        output = _slugged({**FULL_PASS, "Data/{slug}/receipts.jsonl": b"{slug}-1\n" + lines.encode()},
+                          writer)
     elif case == "the primary at version 2":
-        output = slug_out({**FULL_PASS, "Data/{slug}/receipts.jsonl":
-                           b"{slug}-1\n" + _receipt("{day}", PRIMARY, "2").encode()})
+        output = _slugged({**FULL_PASS, "Data/{slug}/receipts.jsonl":
+                           b"{slug}-1\n" + _receipt("{day}", PRIMARY, "2").encode()}, writer)
     elif case == "a removed line only":
         output = None
     else:
-        output, refuse = slug_out(NEXT_DAY_PASS), True
+        output, refuse = _slugged(NEXT_DAY_PASS, writer), True
     if output is None:
         # the seed's receipts file holds a next-day line; this pass removes it
         # (no writer does; the test pins that the step counts added lines only)
+        rel = f"Data/{slug}/receipts.jsonl"
         for attempt in range(2):
             base = tmp_path / f"r{attempt}"; base.mkdir()
-            day = _tokyo_next_day()
-            origin, runner = _runner(base, "jp", server_changes_lock=False, output={})
-            _write(runner, "Data/jp/receipts.jsonl", "jp-1\n" + _receipt(day))
+            day = _next_day(writer)
+            origin, runner = _runner(base, slug, server_changes_lock=False, output={})
+            _write(runner, rel, f"{slug}-1\n" + _receipt(day))
             # the runner clone has no identity of its own (the step sets one):
             # give these two setup commands one, or a CI runner refuses them
             ident = ("-c", "user.name=t", "-c", "user.email=t@example.test")
             _git(runner, *ident, "commit", "-qam", "seed a next-day line")
             _git(runner, *ident, "pull", "-q", "--rebase", "origin", "main")
             _git(runner, "push", "-q", "origin", "HEAD:main")
-            _write(runner, "Data/jp/receipts.jsonl", "jp-1\n")
+            _write(runner, rel, f"{slug}-1\n")
             gh_out = base / "github_output"; gh_out.write_text("")
-            step = _step("jp.yml", "Commit & push")
+            step = _step(writer, "Commit & push")
             r = subprocess.run([*conftest.github_shell(step), "sleep() { :; }\n" + step["run"]],
                                cwd=runner, capture_output=True, text=True, timeout=120,
                                env={**os.environ, "GITHUB_OUTPUT": str(gh_out)})
-            if _tokyo_next_day() == day:
+            if _next_day(writer) == day:
                 break
         assert r.returncode == 0, r.stdout + r.stderr
         assert gh_out.read_text() == ""
         return
-    r, gh_out, _, _ = _jp_commit(tmp_path, output, refuse=refuse)
+    r, gh_out, _, _ = _dm_commit(tmp_path, output, writer, refuse=refuse)
     assert r.returncode == (1 if refuse else 0), r.stdout + r.stderr
     assert gh_out == "", f"{case}: the step must not report a pushed receipt"
-    assert "pushed the receipt for JP day" not in r.stdout
+    assert f"pushed the receipt for {word} day" not in r.stdout
 
 
-def test_jp_a_failed_day_lookup_never_stops_the_commit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("writer", DM_WRITERS)
+def test_a_failed_day_lookup_never_stops_the_commit(tmp_path, monkeypatch, writer):
     """With a `python3` that fails, the step must still commit and push the
     receipt (exit 0, on origin) and report no ping."""
     bin_dir = tmp_path / "bin"
@@ -876,19 +902,20 @@ def test_jp_a_failed_day_lookup_never_stops_the_commit(tmp_path, monkeypatch):
     (bin_dir / "python3").write_text("#!/bin/sh\nexit 1\n")
     (bin_dir / "python3").chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    out = {k.format(slug="jp"): v.replace(b"{slug}", b"jp") for k, v in NEXT_DAY_PASS.items()}
-    r, gh_out, origin, base = _jp_commit(tmp_path, out)
+    r, gh_out, origin, base = _dm_commit(tmp_path, _slugged(NEXT_DAY_PASS, writer), writer)
     assert r.returncode == 0, r.stdout + r.stderr
     assert gh_out == ""
-    assert '"target"' in _on_origin(base, origin, "Data/jp/receipts.jsonl"), "the receipt still lands"
+    rel = f"Data/{DEAD_MAN[writer]['slug']}/receipts.jsonl"
+    assert '"target"' in _on_origin(base, origin, rel), "the receipt still lands"
 
 
-def _jp_stand_in(bin_dir: Path, name: str, body: str) -> None:
+def _dm_stand_in(bin_dir: Path, name: str, body: str) -> None:
     bin_dir.mkdir(exist_ok=True)
     (bin_dir / name).write_text("#!/bin/sh\n" + body)
     (bin_dir / name).chmod(0o755)
 
 
+@pytest.mark.parametrize("writer", DM_WRITERS)
 @pytest.mark.parametrize("case", ["a malformed line next to the matching one",
                                   "an added line that looks like a file header",
                                   "a JSON line that is not an object",
@@ -896,14 +923,15 @@ def _jp_stand_in(bin_dir: Path, name: str, body: str) -> None:
                                   "git diff prints the lines, then fails",
                                   "git diff --name-only prints the file, then fails",
                                   "git diff --name-only fails, printing nothing"])
-def test_jp_a_partial_read_reports_nothing_and_the_push_goes_ahead(tmp_path, monkeypatch, case):
+def test_a_partial_read_reports_nothing_and_the_push_goes_ahead(tmp_path, monkeypatch, case, writer):
     """The day is reported only from a read that finished: both git diffs and
     the reader exit 0 and every added line inside a hunk is a JSON object (an
     added line beginning "++ " shows as "+++ ", like a file header, and must
     be parsed, not skipped). Otherwise one fixed line says so, the receipt
     still lands, and nothing is reported."""
-    out = {k.format(slug="jp"): v.replace(b"{slug}", b"jp") for k, v in NEXT_DAY_PASS.items()}
-    rel = "Data/jp/receipts.jsonl"
+    word = DEAD_MAN[writer]["word"]
+    out = _slugged(NEXT_DAY_PASS, writer)
+    rel = f"Data/{DEAD_MAN[writer]['slug']}/receipts.jsonl"
     bin_dir = tmp_path / "bin"
     if case == "a malformed line next to the matching one":
         out[rel] += b'{"target": "{day}", "strategy": \n'
@@ -913,37 +941,37 @@ def test_jp_a_partial_read_reports_nothing_and_the_push_goes_ahead(tmp_path, mon
         out[rel] += b'["{day}"]\n'
     elif case == "the reader prints the day, then fails":
         real = shutil.which("python3")
-        _jp_stand_in(bin_dir, "python3", f'"{real}" "$@"\nexit 1\n')
+        _dm_stand_in(bin_dir, "python3", f'"{real}" "$@"\nexit 1\n')
     else:
         real = shutil.which("git")
         fail = {"git diff prints the lines, then fails": f'*" -U0 "*) "{real}" "$@"; exit 1;;',
                 "git diff --name-only prints the file, then fails":
                     f'*" --name-only "*) "{real}" "$@"; exit 1;;',
                 "git diff --name-only fails, printing nothing": '*" --name-only "*) exit 1;;'}[case]
-        _jp_stand_in(bin_dir, "git", f'case " $* " in {fail} esac\nexec "{real}" "$@"\n')
+        _dm_stand_in(bin_dir, "git", f'case " $* " in {fail} esac\nexec "{real}" "$@"\n')
     if bin_dir.exists():
         monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    r, gh_out, origin, base = _jp_commit(tmp_path, out)
+    r, gh_out, origin, base = _dm_commit(tmp_path, out, writer)
     assert r.returncode == 0, r.stdout + r.stderr
     assert gh_out == "", f"{case}: no report from a partial read"
     assert ("dead-man check: this commit's added receipt lines could not be read in full"
             in r.stdout), r.stdout
-    assert "pushed the receipt for JP day" not in r.stdout
+    assert f"pushed the receipt for {word} day" not in r.stdout
     assert '"target"' in _on_origin(base, origin, rel), "the receipt still lands"
 
 
-def test_jp_a_clean_read_prints_no_warning(tmp_path):
-    out = {k.format(slug="jp"): v.replace(b"{slug}", b"jp") for k, v in NEXT_DAY_PASS.items()}
-    r, gh_out, _, _ = _jp_commit(tmp_path, out)
+@pytest.mark.parametrize("writer", DM_WRITERS)
+def test_a_clean_read_prints_no_warning(tmp_path, writer):
+    r, gh_out, _, _ = _dm_commit(tmp_path, _slugged(NEXT_DAY_PASS, writer), writer)
     assert gh_out == "receipt_pushed=true\n"
     assert "dead-man check:" not in r.stdout
 
 
-# THE TOKYO DATE, on a pinned clock. The step's reader asks datetime.now() for
-# Tokyo's date; a sitecustomize on PYTHONPATH swaps datetime.datetime for a
-# subclass whose now() reads TALEA_TEST_NOW, so the UNALTERED step runs at a
-# chosen instant. The days are written out by hand (JST = UTC+9, no DST), not
-# computed, and lie in 2027, so a pin that failed to load cannot pass.
+# THE MARKET'S DATE, on a pinned clock. The step's reader asks datetime.now()
+# for the market's date; a sitecustomize on PYTHONPATH swaps datetime.datetime
+# for a subclass whose now() reads TALEA_TEST_NOW, so the UNALTERED step runs at
+# a chosen instant. The days are written out by hand, not computed, and lie in
+# 2027, so a pin that failed to load cannot pass.
 SITECUSTOMIZE = """\
 import datetime as _dt, os
 _now = os.environ.get("TALEA_TEST_NOW")
@@ -957,29 +985,42 @@ if _now:
     _dt.datetime = _Pinned
 """
 
-TOKYO_NEXT_DAY = [                      # (UTC instant, JST, the next JP day)
-    ("2027-01-10T14:59:59+00:00", "2027-01-11"),   # 23:59:59 JST on the 10th
-    ("2027-01-10T15:00:01+00:00", "2027-01-12"),   # 00:00:01 JST on the 11th
-    ("2027-01-10T17:13:00+00:00", "2027-01-12"),   # 02:13 JST, a cron rung
-    ("2027-01-10T22:08:00+00:00", "2027-01-12"),   # 07:08 JST
-    ("2027-01-10T23:59:59+00:00", "2027-01-12"),   # 08:59:59 JST
-    ("2027-01-11T00:00:01+00:00", "2027-01-12"),   # 09:00:01 JST
-    ("2027-01-11T00:59:59+00:00", "2027-01-12"),   # 09:59:59 JST, just before the gate
+NEXT_DAY_ON_A_PINNED_CLOCK = [            # (writer, UTC instant, the market's next day)
+    # JP: JST = UTC+9, no DST
+    ("jp.yml", "2027-01-10T14:59:59+00:00", "2027-01-11"),   # 23:59:59 JST on the 10th
+    ("jp.yml", "2027-01-10T15:00:01+00:00", "2027-01-12"),   # 00:00:01 JST on the 11th
+    ("jp.yml", "2027-01-10T17:13:00+00:00", "2027-01-12"),   # 02:13 JST, a cron rung
+    ("jp.yml", "2027-01-10T22:08:00+00:00", "2027-01-12"),   # 07:08 JST
+    ("jp.yml", "2027-01-10T23:59:59+00:00", "2027-01-12"),   # 08:59:59 JST
+    ("jp.yml", "2027-01-11T00:00:01+00:00", "2027-01-12"),   # 09:00:01 JST
+    ("jp.yml", "2027-01-11T00:59:59+00:00", "2027-01-12"),   # 09:59:59 JST, just before the gate
+    # ERCOT: CST = UTC-6, CDT = UTC-5
+    ("ercot.yml", "2027-01-11T05:59:59+00:00", "2027-01-11"),   # 23:59:59 CST on the 10th
+    ("ercot.yml", "2027-01-11T06:00:01+00:00", "2027-01-12"),   # 00:00:01 CST on the 11th
+    ("ercot.yml", "2027-01-11T07:23:00+00:00", "2027-01-12"),   # 01:23 CST, a cron rung
+    ("ercot.yml", "2027-01-11T15:59:59+00:00", "2027-01-12"),   # 09:59:59 CST, just before the deadline
+    ("ercot.yml", "2027-07-11T04:59:59+00:00", "2027-07-11"),   # 23:59:59 CDT on the 10th
+    ("ercot.yml", "2027-07-11T05:00:01+00:00", "2027-07-12"),   # 00:00:01 CDT on the 11th
+    ("ercot.yml", "2027-07-11T14:59:59+00:00", "2027-07-12"),   # 09:59:59 CDT, just before the deadline
+    ("ercot.yml", "2027-03-14T06:00:01+00:00", "2027-03-15"),   # 00:00:01 CST, the day CDT begins
+    ("ercot.yml", "2027-03-14T14:00:00+00:00", "2027-03-15"),   # 09:00 CDT that day
+    ("ercot.yml", "2027-11-07T06:30:00+00:00", "2027-11-08"),   # 01:30 CDT, the first of two
+    ("ercot.yml", "2027-11-07T07:30:00+00:00", "2027-11-08"),   # 01:30 CST, the second
 ]
 
 
-def _jp_commit_at(tmp_path: Path, instant: str, target: str):
-    """jp.yml's commit step, unaltered, at a pinned instant, with the primary's
-    receipt for `target`. Returns (result, what it wrote to GITHUB_OUTPUT)."""
+def _commit_at(tmp_path: Path, instant: str, target: str, writer: str):
+    """The writer's commit step, unaltered, at a pinned instant, with the
+    primary's receipt for `target`. Returns (result, what it wrote to
+    GITHUB_OUTPUT)."""
     pin = tmp_path / "pin"
     pin.mkdir(parents=True)
     (pin / "sitecustomize.py").write_text(SITECUSTOMIZE)
-    out = {k.format(slug="jp"): v.replace(b"{slug}", b"jp").replace(b"{day}", target.encode())
-           for k, v in NEXT_DAY_PASS.items()}
-    origin, runner = _runner(tmp_path, "jp", server_changes_lock=False, output=out)
+    out = {k: v.replace(b"{day}", target.encode()) for k, v in _slugged(NEXT_DAY_PASS, writer).items()}
+    origin, runner = _runner(tmp_path, DEAD_MAN[writer]["slug"], server_changes_lock=False, output=out)
     gh_out = tmp_path / "github_output"
     gh_out.write_text("")
-    step = _step("jp.yml", "Commit & push")
+    step = _step(writer, "Commit & push")
     path = os.pathsep.join(p for p in (str(pin), os.environ.get("PYTHONPATH", "")) if p)
     r = subprocess.run([*conftest.github_shell(step), "sleep() { :; }\n" + step["run"]],
                        cwd=runner, capture_output=True, text=True, timeout=120,
@@ -988,37 +1029,47 @@ def _jp_commit_at(tmp_path: Path, instant: str, target: str):
     return r, gh_out.read_text()
 
 
-@pytest.mark.parametrize("instant,next_day", TOKYO_NEXT_DAY)
-def test_jp_next_day_is_tokyo_s_on_a_pinned_clock(tmp_path, instant, next_day):
-    """The next JP day's receipt is reported; the day before's is not. Under a
-    UTC clock (ZoneInfo("UTC")), every instant from 15:00Z to 23:59:59Z fails."""
-    r, gh_out = _jp_commit_at(tmp_path / "next", instant, next_day)
+@pytest.mark.parametrize("writer,instant,next_day", NEXT_DAY_ON_A_PINNED_CLOCK)
+def test_next_day_is_the_market_s_on_a_pinned_clock(tmp_path, writer, instant, next_day):
+    """The market's next day's receipt is reported; the day before's is not.
+    Under a UTC clock (ZoneInfo("UTC")), JP fails from 15:00Z to 23:59:59Z and
+    ERCOT at 23:59:59 local, the evening before its day turns."""
+    word = DEAD_MAN[writer]["word"]
+    r, gh_out = _commit_at(tmp_path / "next", instant, next_day, writer)
     assert r.returncode == 0, r.stdout + r.stderr
     assert gh_out == "receipt_pushed=true\n", f"{instant}: the receipt for {next_day} must report"
-    assert f"pushed the receipt for JP day {next_day}" in r.stdout
+    assert f"pushed the receipt for {word} day {next_day}" in r.stdout
     from datetime import date, timedelta
     before = (date.fromisoformat(next_day) - timedelta(days=1)).isoformat()
-    r, gh_out = _jp_commit_at(tmp_path / "before", instant, before)
+    r, gh_out = _commit_at(tmp_path / "before", instant, before, writer)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert gh_out == "", f"{instant}: a receipt for {before} is not the next JP day's"
+    assert gh_out == "", f"{instant}: a receipt for {before} is not the next {word} day's"
 
 
-def test_jp_ping_condition_names_loops_primary():
+@pytest.mark.parametrize("writer", DM_WRITERS)
+def test_ping_condition_names_loops_primary_and_the_market_s_zone(writer):
     """The step's literals are the tick's primary key (loop.STRATEGY and
-    loop.STRATEGY_VERSION): a promotion under R1 must change both together."""
+    loop.STRATEGY_VERSION): a promotion under R1 must change both together.
+    And the day is the market's own zone, the one its tick commits by."""
     from talea import loop
-    run = _commit_step("jp.yml")
+    from talea.markets import MARKETS
+    run = _commit_step(writer)
     assert f'r.get("strategy") == "{loop.STRATEGY}"' in run
     assert f'r.get("strategy_version") == "{loop.STRATEGY_VERSION}"' in run
+    zone = DEAD_MAN[writer]["zone"]
+    assert f'ZoneInfo("{zone}")' in run and run.count("ZoneInfo(") == 1   # the one call
+    assert str(MARKETS[DEAD_MAN[writer]["slug"]].tz) == zone
 
 
 def _ping(tmp_path: Path, url: str | None, curl_exit: int = 0, *, curl_sleep: int = 0,
-          bound_s: str | None = None) -> tuple[subprocess.CompletedProcess, str]:
-    """Run the ping step under GitHub's shell with a stand-in `curl` that logs
-    its arguments, writes the URL to its stderr (as a real curl's error text
-    could), sleeps `curl_sleep` seconds and exits `curl_exit`. Returns (result,
-    the logged calls)."""
-    step = _step("jp.yml", "Dead-man ping")
+          bound_s: str | None = None, writer: str = "jp.yml",
+          extra_env: dict | None = None) -> tuple[subprocess.CompletedProcess, str]:
+    """Run the writer's ping step under GitHub's shell with a stand-in `curl`
+    that logs its arguments, writes the URL to its stderr (as a real curl's
+    error text could), sleeps `curl_sleep` seconds and exits `curl_exit`.
+    Returns (result, the logged calls)."""
+    dm = DEAD_MAN[writer]
+    step = _step(writer, "Dead-man ping")
     bin_dir, log = tmp_path / "bin", tmp_path / "curl.log"
     bin_dir.mkdir()
     curl = bin_dir / "curl"
@@ -1026,12 +1077,14 @@ def _ping(tmp_path: Path, url: str | None, curl_exit: int = 0, *, curl_sleep: in
                     f'printf "curl: (7) Failed to connect to %s\\n" "$*" >&2\n'
                     f'sleep {curl_sleep}\nexit {curl_exit}\n')
     curl.chmod(0o755)
-    env = {k: v for k, v in os.environ.items() if k not in ("JP_HEARTBEAT_URL", "JP_PING_BOUND_S")}
+    names = {d[k] for d in DEAD_MAN.values() for k in ("secret", "bound")}
+    env = {k: v for k, v in os.environ.items() if k not in names}
     env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
     if url is not None:
-        env["JP_HEARTBEAT_URL"] = url
+        env[dm["secret"]] = url
     if bound_s is not None:
-        env["JP_PING_BOUND_S"] = bound_s
+        env[dm["bound"]] = bound_s
+    env.update(extra_env or {})
     r = subprocess.run([*conftest.github_shell(step), step["run"]], cwd=tmp_path,
                        capture_output=True, text=True, timeout=60, env=env)
     return r, log.read_text() if log.exists() else ""
@@ -1044,40 +1097,56 @@ def _url_hidden(r: subprocess.CompletedProcess) -> None:
     assert "placeholder-check" not in r.stdout + r.stderr, "the step printed part of the URL"
 
 
+@pytest.mark.parametrize("writer", DM_WRITERS)
 @pytest.mark.parametrize("url", [None, ""])
-def test_jp_ping_with_no_secret_skips_quietly_and_passes(tmp_path, url):
-    r, calls = _ping(tmp_path, url)
+def test_ping_with_no_secret_skips_quietly_and_passes(tmp_path, url, writer):
+    dm = DEAD_MAN[writer]
+    r, calls = _ping(tmp_path, url, writer=writer)
     assert r.returncode == 0, r.stdout + r.stderr
     assert calls == "", "no secret, no request"
-    assert "dead-man ping skipped: JP_HEARTBEAT_URL is not set" in r.stdout
+    assert r.stdout == f"dead-man ping skipped: {dm['secret']} is not set (ops sheet {dm['sheet']})\n"
 
 
-def test_jp_ping_calls_the_plain_success_url_once(tmp_path):
-    r, calls = _ping(tmp_path, PING_URL)
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert calls.splitlines() == [
-        f"-fs -m 10 --retry 2 --retry-max-time 20 -o /dev/null {PING_URL}"], calls
-    assert "dead-man ping sent" in r.stdout
+@pytest.mark.parametrize("writer", DM_WRITERS)
+def test_ping_reads_only_its_own_market_s_secret(tmp_path, writer):
+    """The other writer's secret set, this one's not: no request (the same
+    curl stand-in as the other ping tests, which logs every call)."""
+    other = next(w for w in DM_WRITERS if w != writer)
+    r, calls = _ping(tmp_path, None, writer=writer, extra_env={DEAD_MAN[other]["secret"]: PING_URL})
+    assert r.returncode == 0 and "dead-man ping skipped" in r.stdout, r.stdout
+    assert calls == "", "no request with another market's secret"
     _url_hidden(r)
 
 
-def test_jp_ping_failure_never_fails_the_job(tmp_path):
+@pytest.mark.parametrize("writer", DM_WRITERS)
+def test_ping_calls_the_plain_success_url_once(tmp_path, writer):
+    r, calls = _ping(tmp_path, PING_URL, writer=writer)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert calls.splitlines() == [
+        f"-fs -m 10 --retry 2 --retry-max-time 20 -o /dev/null {PING_URL}"], calls
+    assert r.stdout == "dead-man ping sent\n"
+    _url_hidden(r)
+
+
+@pytest.mark.parametrize("writer", DM_WRITERS)
+def test_ping_failure_never_fails_the_job(tmp_path, writer):
     """A failed step would send the tick-failure email for a receipt that is on
     origin. The step passes and says the ping failed."""
-    r, calls = _ping(tmp_path, PING_URL, curl_exit=7)
+    r, calls = _ping(tmp_path, PING_URL, curl_exit=7, writer=writer)
     assert r.returncode == 0, r.stdout + r.stderr
     assert len(calls.splitlines()) == 1
     assert "dead-man ping FAILED (exit 7;" in r.stdout
     _url_hidden(r)
 
 
-def test_jp_ping_is_bounded_and_a_hung_curl_never_fails_the_job(tmp_path):
+@pytest.mark.parametrize("writer", DM_WRITERS)
+def test_ping_is_bounded_and_a_hung_curl_never_fails_the_job(tmp_path, writer):
     """A curl that hangs past the bound is killed by `timeout` (exit 124); the
     step still passes, says so, and prints neither the URL nor curl's text. The
-    bound is 30 s in production; the test sets 2 s through JP_PING_BOUND_S."""
+    bound is 30 s in production; the test sets 2 s through the bound variable."""
     import time
     t0 = time.monotonic()
-    r, calls = _ping(tmp_path, PING_URL, curl_sleep=30, bound_s="2")
+    r, calls = _ping(tmp_path, PING_URL, curl_sleep=30, bound_s="2", writer=writer)
     took = time.monotonic() - t0
     assert r.returncode == 0, r.stdout + r.stderr
     assert took < 15, f"the bound did not stop the hung curl ({took:.1f} s)"
@@ -1086,29 +1155,34 @@ def test_jp_ping_is_bounded_and_a_hung_curl_never_fails_the_job(tmp_path):
     _url_hidden(r)
 
 
-def test_jp_ping_bound_defaults_to_30_seconds():
-    """Production sets no JP_PING_BOUND_S: the step's own default is the bound."""
-    run = _step("jp.yml", "Dead-man ping")["run"]
-    assert 'timeout "${JP_PING_BOUND_S:-30}" curl ' in run
+@pytest.mark.parametrize("writer", DM_WRITERS)
+def test_ping_bound_defaults_to_30_seconds(writer):
+    """Production sets no bound variable: the step's own default is the bound."""
+    bound = DEAD_MAN[writer]["bound"]
+    run = _step(writer, "Dead-man ping")["run"]
+    assert f'timeout "${{{bound}:-30}}" curl ' in run
     _private_workflows()
-    code = "\n".join(l for l in (WORKFLOWS / "jp.yml").read_text().splitlines()
+    code = "\n".join(l for l in (WORKFLOWS / writer).read_text().splitlines()
                      if not l.lstrip().startswith("#"))
-    assert code.count("JP_PING_BOUND_S") == 1, "nothing in the workflow may set the bound"
+    assert code.count(bound) == 1, "nothing in the workflow may set the bound"
 
 
-def test_jp_ping_is_wired_to_the_pushed_receipt_only():
+@pytest.mark.parametrize("writer", DM_WRITERS)
+def test_ping_is_wired_to_the_pushed_receipt_only(writer):
     """The ping step runs only on the commit step's report, reads the URL from
-    the repository secret, and names no other healthchecks endpoint (/start
-    moves the grace period earlier; /fail and /log are not the agreed signal).
-    Only jp.yml pings."""
+    its market's repository secret, and names no other healthchecks endpoint
+    (/start moves the grace period earlier; /fail and /log are not the agreed
+    signal). Each secret is read by its own writer only."""
+    dm = DEAD_MAN[writer]
     _private_workflows()
-    text = (WORKFLOWS / "jp.yml").read_text()
+    text = (WORKFLOWS / writer).read_text()
     code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
     tick = _jobs(code)["tick"]
-    assert re.search(r"(?m)^      - name: Commit & push Data/jp .*\n        id: commit$", tick)
+    assert re.search(rf"(?m)^      - name: Commit & push Data/{dm['slug']} .*\n        id: commit$", tick)
     names = [s["name"] for s in conftest.workflow_steps(text)]
-    commit = names.index("Commit & push Data/jp (rebase-retry vs the server's pushes)")
+    commit = names.index(f"Commit & push Data/{dm['slug']} (rebase-retry vs the server's pushes)")
     assert names[commit + 1].startswith("Dead-man ping"), "the ping step comes right after the push"
+    assert names[commit + 1] == f"Dead-man ping, only after this run pushed the next {dm['word']} day's primary receipt"
     ping = tick.split("      - name: Dead-man ping", 1)[1]
     assert ping.splitlines()[1:6] == [
         "        if: steps.commit.outputs.receipt_pushed == 'true'",
@@ -1116,13 +1190,14 @@ def test_jp_ping_is_wired_to_the_pushed_receipt_only():
         "        timeout-minutes: 1",       # pinned: its curl is bounded at 30 s (round 5)
         "        shell: bash",
         "        env:"]
-    assert "          JP_HEARTBEAT_URL: ${{ secrets.JP_HEARTBEAT_URL }}" in ping.splitlines()
-    assert code.count("JP_HEARTBEAT_URL }}") == 1 and code.count("receipt_pushed") == 2
+    secret = dm["secret"]
+    assert f"          {secret}: ${{{{ secrets.{secret} }}}}" in ping.splitlines()
+    assert code.count(f"{secret} }}}}") == 1 and code.count("receipt_pushed") == 2
     for word in ("/start", "/fail", "/log", "hc-ping.com"):
-        assert word not in code, f"jp.yml must not name {word!r}"
+        assert word not in code, f"{writer} must not name {word!r}"
     for other in sorted(PINNED):
-        if other != "jp.yml":
-            assert "JP_HEARTBEAT_URL" not in (WORKFLOWS / other).read_text(), other
+        if other != writer:
+            assert secret not in (WORKFLOWS / other).read_text(), other
 
 
 
@@ -1251,54 +1326,99 @@ def test_jp_refresh_comes_after_the_checkout_and_before_the_tick():
     assert code.count("Refresh to main") == 1, "only the tick job refreshes; the key probe never ticks"
 
 
-JP_STEP_BOUNDS = [1, 2, 2, 1, 2, 5, 4, 1]      # drill, checkout, refresh, setup-uv, uv sync, tick, commit, ping
 PING = "Dead-man ping, only after this run pushed the next JP day's primary receipt"
+ERCOT_PING = "Dead-man ping, only after this run pushed the next ERCOT day's primary receipt"
+# Each writer's tick job, step by step: (the step's label as conftest.job_bounds
+# reads it, its own bound). Bound to the step, so a bound moved to another step
+# fails as surely as a changed one.
+WRITER_BOUNDS = {
+    "jp.yml": {
+        "job": range(15, 21),           # ruled 15 to 20 minutes (register D-44)
+        "steps": [
+            ("Drill (manual run only), fails before the tick", 1),
+            ("actions/checkout@v4", 2),
+            ("Refresh to main as it is now, before the tick", 2),
+            ("astral-sh/setup-uv@v5", 1),
+            ("uv sync --no-dev", 2),
+            ("JP tick (fetch + settle + commit into Data/jp)", 5),
+            ("Commit & push Data/jp (rebase-retry vs the server's pushes)", 4),
+            (PING, 1),
+        ],
+        "ping": PING,
+    },
+    "ercot.yml": {
+        "job": range(20, 21),           # exactly 20 (register T-51)
+        "steps": [
+            ("Drill (manual run only), fails before the tick", 1),
+            ("actions/checkout@v4", 2),
+            ("astral-sh/setup-uv@v5", 1),
+            ("uv sync --no-dev", 2),
+            ("ERCOT tick (fetch + settle + commit into Data/ercot)", 7),
+            ("Commit & push Data/ercot (rebase-retry vs the server's pushes)", 4),
+            (ERCOT_PING, 1),
+        ],
+        "ping": ERCOT_PING,
+    },
+}
 
 
-def _check_jp_bounds(text: str) -> None:
-    """jp.yml's tick job, as PARSED: a whole-number job bound within the ruled
-    15 to 20 minutes, a whole-number bound on every step, exactly the agreed
-    list, and the steps' sum at most the job's minus 2; and `continue-on-error`
-    nowhere in the file but on the dead-man ping, where it is True."""
+def _check_bounds(text: str, writer: str) -> None:
+    """A writer's tick job, as PARSED: a whole-number job bound within its
+    ruled range, a whole-number bound on every step, exactly the agreed list,
+    each bound on its own step, and the steps' sum at most the job's minus 2;
+    `continue-on-error` nowhere in the file but on the writer's dead-man
+    ping, where it is True; and the notify job's 3 minutes and the key
+    probe's 5."""
+    want = WRITER_BOUNDS[writer]
     job_raw, steps = conftest.job_bounds(text, "tick")
     job = conftest.plain_int(job_raw)
-    assert 15 <= job <= 20, job
-    bounds = [conftest.plain_int(b) for _, b in steps]
-    assert bounds == JP_STEP_BOUNDS, steps
+    assert job in want["job"], job
+    got = [(label, conftest.plain_int(b)) for label, b in steps]
+    assert got == want["steps"], steps
+    bounds = [b for _, b in got]
     assert sum(bounds) <= job - 2, (job, bounds)
     wf = conftest.load_workflow(text)
-    ping = [n for n, st in enumerate(wf["jobs"]["tick"]["steps"]) if st.get("name") == PING]
+    for other, minutes in (("notify", 3), ("key-probe", 5)):
+        assert conftest.plain_int(wf["jobs"][other].get("timeout-minutes")) == minutes, other
+    ping = [n for n, st in enumerate(wf["jobs"]["tick"]["steps"]) if st.get("name") == want["ping"]]
     assert len(ping) == 1, "the dead-man ping step is gone or doubled"
     assert conftest.key_paths(wf, "continue-on-error") == [f"/jobs/tick/steps[{ping[0]}]/continue-on-error"]
     flag = wf["jobs"]["tick"]["steps"][ping[0]]["continue-on-error"]
     assert isinstance(flag, conftest.Scalar) and flag.style is None and flag == "true", repr(flag)
 
 
-def _jp_text() -> str:
+def _writer_text(writer: str) -> str:
     _private_workflows()
-    return (WORKFLOWS / "jp.yml").read_text()
+    return (WORKFLOWS / writer).read_text()
 
 
-def test_every_jp_tick_step_has_its_own_bound_inside_the_job_s():
-    """Round 5 (measured on hosted Actions): a job cut by its JOB-level bound
-    ends `cancelled` without the run being cancelled, so `notify` does not run
-    and nothing is emailed; a step cut by its own bound ends the job as
-    `failure`, and `notify` emails. So every step of jp.yml's tick job has its
-    own bound inside the job's. Round 8: read from the parsed file, so no
-    layout, quoting or escaping can show the test something GitHub would not
-    run. The one step allowed to fail without failing the job is the dead-man
-    ping, as the docs say."""
-    _check_jp_bounds(_jp_text())
+@pytest.mark.parametrize("writer", sorted(WRITER_BOUNDS))
+def test_every_writer_tick_step_has_its_own_bound_inside_the_job_s(writer):
+    """Round 5 of D-44 (measured on hosted Actions): a job cut by its
+    JOB-level bound ends `cancelled` without the run being cancelled, so
+    `notify` does not run and nothing is emailed; a step cut by its own bound
+    ends the job as `failure`, and `notify` emails. So every step of each
+    writer's tick job has its own bound inside the job's (jp.yml since D-44,
+    ercot.yml since T-51). Read from the parsed file, so no layout, quoting or
+    escaping can show the test something GitHub would not run. The one step
+    allowed to fail without failing the job is each writer's dead-man ping."""
+    _check_bounds(_writer_text(writer), writer)
+
+
+def test_the_bounds_table_covers_every_writer():
+    assert sorted(WRITER_BOUNDS) == sorted(WRITER_WORKFLOWS)
 
 
 SETUP_UV = "      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: 1\n"
 JOB_BOUND = "    timeout-minutes: 20\n    # THE PUSH CREDENTIAL"
 PING_FLAG = "        continue-on-error: true\n"
 NOTIFY = "  notify:\n    needs: tick\n"
+NOTIFY_BOUND = "    if: failure() || cancelled()\n    runs-on: ubuntu-latest\n    timeout-minutes: 3\n"
+PROBE_BOUND = "    environment: writers\n    timeout-minutes: 5\n"
+CHECKOUT_BOUND = "          ssh-key: ${{ secrets.WRITERS_DEPLOY_KEY }}\n        timeout-minutes: 2\n"
 
-
-@pytest.mark.parametrize("old, new", [
-    # an unbounded ninth step, appended to the tick job's steps
+_BOTH = [
+    # an unbounded extra step, appended to the tick job's steps
     (SETUP_UV, SETUP_UV + "      - name: unbounded\n        run: sleep 9999\n"),
     # a step's bound swallowed by a quoted multi-line name (rounds 7 and 8)
     (SETUP_UV, '      - uses: astral-sh/setup-uv@v5\n        name: "Set up uv\n        timeout-minutes: 1\n        "\n'),
@@ -1321,26 +1441,59 @@ NOTIFY = "  notify:\n    needs: tick\n"
     (SETUP_UV, "      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: ! 1\n"),
     (SETUP_UV, "      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: true\n"),
     (SETUP_UV, "      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: 1.0\n"),
-    # the job's bound: 024 (20 to PyYAML, 24 to Actions), over the range, inside the margin
+    # setup-uv's bound moved onto the checkout: the sum is unchanged, the binding is not
+    (SETUP_UV + "      - run: uv sync --no-dev          # prod tick — no test deps needed\n        timeout-minutes: 2\n",
+     "      - uses: astral-sh/setup-uv@v5\n        timeout-minutes: 2\n"
+     "      - run: uv sync --no-dev          # prod tick — no test deps needed\n        timeout-minutes: 1\n"),
+    # the job's bound: 024 (20 to PyYAML, 24 to Actions), over the range, under it
     (JOB_BOUND, "    timeout-minutes: 024\n    # THE PUSH CREDENTIAL"),
     (JOB_BOUND, "    timeout-minutes: 21\n    # THE PUSH CREDENTIAL"),
-    (JOB_BOUND, "    timeout-minutes: 19\n    # THE PUSH CREDENTIAL"),      # 18 > 19 - 2: the margin
     (JOB_BOUND, "    timeout-minutes: 14\n    # THE PUSH CREDENTIAL"),
-    # the ping's flag: `yes` is a string to Actions; quoted, it is a string too
-    (PING_FLAG, "        continue-on-error: yes\n"),
-    (PING_FLAG, '        continue-on-error: "true"\n'),
-    (PING_FLAG, "        continue-on-error: !!str true\n"),                               # round 10
     # a FALSE continue-on-error on another step: the key's presence is what is refused
     (SETUP_UV, SETUP_UV + "        continue-on-error: false\n"),
     # a continue-on-error outside the tick job: the search covers the whole file
     (NOTIFY, NOTIFY.replace("    needs: tick\n", "    needs: tick\n    continue-on-error: false\n")),
-])
-def test_each_disguise_of_jp_yml_s_bounds_fails_the_check(old, new):
-    """The regressions agreed in round 8, each made on the real file."""
-    text = _jp_text()
-    assert text.count(old) == 1, old
+    # the ping's flag: `yes` is a string to Actions; quoted, it is a string too
+    (PING_FLAG, "        continue-on-error: yes\n"),
+    (PING_FLAG, '        continue-on-error: "true"\n'),
+    (PING_FLAG, "        continue-on-error: !!str true\n"),                               # round 10
+    # the ping's flag dropped: its own failure would then fail the job and email
+    (PING_FLAG, ""),
+    # JP's margin (18 > 17); for ERCOT also off its exact 20
+    (JOB_BOUND, "    timeout-minutes: 19\n    # THE PUSH CREDENTIAL"),
+    # the notify job's and the key probe's own bounds
+    (NOTIFY_BOUND, NOTIFY_BOUND.replace("timeout-minutes: 3", "timeout-minutes: 30")),
+    (NOTIFY_BOUND, NOTIFY_BOUND.replace("    timeout-minutes: 3\n", "")),
+    (PROBE_BOUND, PROBE_BOUND.replace("timeout-minutes: 5", "timeout-minutes: 50")),
+    # the checkout's bound dropped
+    (CHECKOUT_BOUND, CHECKOUT_BOUND.replace("        timeout-minutes: 2\n", "")),
+]
+_ONLY = {
+    "jp.yml": [
+        # JP's tick at ERCOT's 7 minutes: the sum 20 is over 20 - 2
+        ("        timeout-minutes: 5\n        shell: bash\n        run: uv run --no-dev python -m talea tick --market jp",
+         "        timeout-minutes: 7\n        shell: bash\n        run: uv run --no-dev python -m talea tick --market jp"),
+    ],
+    "ercot.yml": [
+        # 18 > 18 - 2: ERCOT's margin (and off its exact 20)
+        (JOB_BOUND, "    timeout-minutes: 18\n    # THE PUSH CREDENTIAL"),
+        # the tick's 7 minutes back to JP's 5
+        ("        timeout-minutes: 7\n", "        timeout-minutes: 5\n"),
+        # a continue-on-error on ERCOT's tick, which has no ping to excuse one
+        ("        timeout-minutes: 7\n", "        timeout-minutes: 7\n        continue-on-error: true\n"),
+    ],
+}
+DISGUISES = [(w, old, new) for w in sorted(WRITER_BOUNDS) for old, new in _BOTH + _ONLY[w]]
+
+
+@pytest.mark.parametrize("writer, old, new", DISGUISES)
+def test_each_disguise_of_a_writer_s_bounds_fails_the_check(writer, old, new):
+    """The regressions agreed in D-44's round 8, each made on each writer's
+    real file, plus each writer's own (T-51)."""
+    text = _writer_text(writer)
+    assert text.count(old) == 1, (writer, old)
     with pytest.raises(AssertionError):
-        _check_jp_bounds(text.replace(old, new))
+        _check_bounds(text.replace(old, new), writer)
 
 
 def test_the_loader_refuses_duplicate_keys_anywhere():

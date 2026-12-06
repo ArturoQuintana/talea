@@ -170,12 +170,9 @@ def test_the_notify_job_runs_after_the_tick_on_failure_or_cancel(name):
 def test_both_writers_carry_the_same_notify_job_and_drill_step():
     ercot, jp = (_jobs(_workflow(n)) for n in sorted(WRITERS))
     assert ercot["notify"] == jp["notify"]
-    # The drill step is the same in both, but for its own time bound: jp.yml
-    # bounds every tick step (register D-44); ercot.yml gets its bounds in a
-    # follow-up.
-    def unbounded(step):
-        return [l for l in step if not l.strip().startswith("timeout-minutes:")]
-    assert unbounded(_steps(ercot["tick"])[0]) == unbounded(_steps(jp["tick"])[0])
+    # The drill step is the same in both, its time bound included (jp.yml since
+    # register D-44, ercot.yml since T-51).
+    assert _steps(ercot["tick"])[0] == _steps(jp["tick"])[0]
 
 
 @pytest.mark.parametrize("name", sorted(WRITERS))

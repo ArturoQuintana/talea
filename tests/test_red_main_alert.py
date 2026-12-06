@@ -40,6 +40,16 @@ RED_32_DAYS = [_run("failure", "2026-11-10T11:00:00Z", "c" * 40),
 GREEN = [_run("success", "2026-11-11T00:20:00Z", "d" * 40)] + RED_32_DAYS
 
 
+BOT = {"login": "github-actions[bot]"}
+REPO_ENV = {"GITHUB_REPOSITORY": "o/r", "GITHUB_SERVER_URL": "https://github.com"}
+
+
+def _bot(body: str, login: str = "github-actions[bot]", edited: bool = False) -> dict:
+    """A comment as GitHub lists it: who posted it, when, and whether edited."""
+    return {"body": body, "user": {"login": login}, "created_at": NOW_Z,
+            "updated_at": "2026-11-10T13:00:00Z" if edited else NOW_Z}
+
+
 class FakeGitHub:
     """`issue` is the open issue, if any; `filed` the issues already filed
     (open or closed) that the late check reads. Issues it creates are filed
@@ -83,12 +93,32 @@ class FakeGitHub:
         self.log.append(("create", title, owner))
         n = 6 + sum(1 for e in self.log if e[0] == "create")
         self.issue = {"number": n, "title": title, "body": body, "created_at": NOW_Z,
+                      "user": {"login": "github-actions[bot]"},
                       "closed_at": None, "html_url": f"https://example.test/issues/{n}",
                       "labels": [] if getattr(self, "label_dropped", False) else list(labels or [])}
         self.filed.append(self.issue)
         return self.issue
     def comment(self, number, body):
+        if getattr(self, "batch_comment_fails", False) and body.startswith(rma.BATCH_HEAD):
+            raise OSError("comments down")
         self.log.append(("comment", number, body))
+        for i in self.filed:
+            if i.get("number") == number:
+                i.setdefault("comments", []).append(_bot(body))
+    def issue_comments(self, number):
+        self.log.append(("read-comments", number)) if getattr(self, "log_reads", False) else None
+        return list(next((i.get("comments") or [] for i in self.filed if i.get("number") == number), []))
+    def edit_body(self, number, body):
+        self.log.append(("edit", number))
+        if getattr(self, "edit_fails", None):
+            raise self.edit_fails
+        for i in self.filed:
+            if i.get("number") == number:
+                i["body"] = body
+    def issues_titled(self, prefix, since):
+        self.titled_since = since
+        return [i for i in self.filed if i["title"].startswith(prefix)
+                and rma._at(i.get("updated_at") or i["closed_at"] or NOW_Z) >= since]
     def close(self, number):
         self.log.append(("close", number))
         for i in self.filed:
@@ -101,6 +131,7 @@ class FakeGitHub:
 class FakeSMTP:
     sent: list = []
     fail = False
+    refuse: set = set()            # addresses the server refuses while accepting the others
     def __init__(self, host, port, timeout=None):
         assert (host, port) == ("smtp.gmail.com", 587)
     def __enter__(self):
@@ -114,11 +145,13 @@ class FakeSMTP:
             raise OSError("smtp down")
     def send_message(self, msg):
         FakeSMTP.sent.append(msg)
+        rcpts = [a.strip() for h in ("To", "Cc") for a in str(msg.get(h, "")).split(",") if a.strip()]
+        return {a: (550, b"refused") for a in rcpts if a in FakeSMTP.refuse}
 
 
 @pytest.fixture(autouse=True)
 def _reset_smtp():
-    FakeSMTP.sent, FakeSMTP.fail = [], False
+    FakeSMTP.sent, FakeSMTP.fail, FakeSMTP.refuse = [], False, set()
 
 
 def _go(gh, event, env=ENV, **kw):
@@ -375,9 +408,9 @@ def test_mirror_runs_are_read_without_the_token_when_github_refuses_it():
 def test_red_main_workflow_is_wired_and_read_only():
     text = private_file(".github/workflows/red-main.yml").read_text()
     assert re.search(r"workflow_run:\s*\n\s*workflows: \[ci, origin-liveness, mirror-freshness, receipt-push-times, "
-                     r"write-gap, stamp-margin, main-push-provenance, jp-kicker\]", text), \
+                     r"write-gap, stamp-margin, main-push-provenance, jp-kicker, token-route-freshness\]", text), \
         ("must run after every CI, origin-liveness, mirror-freshness, receipt-push-times, write-gap, "
-         "stamp-margin, main-push-provenance and jp-kicker run")
+         "stamp-margin, main-push-provenance, jp-kicker and token-route-freshness run")
     assert "branches: [main]" in text
     assert re.search(r'- cron:\s*"\d+ \d+ \* \* \*"', text), "must repeat daily while red"
     assert "workflow_dispatch" in text and "--drill" in text, "must be drillable on demand"
@@ -464,7 +497,7 @@ def test_a_red_freshness_run_opens_its_own_issue_and_says_what_red_means():
     assert _go(gh, "workflow_run", target=rma.FRESHNESS) == 0
     assert gh.log == [("create", rma.FRESHNESS.title, "owner")]
     assert gh.read == ("mirror-freshness.yml", None)
-    assert len({t.title for t in rma.TARGETS.values()}) == len(rma.TARGETS) == 10
+    assert len({t.title for t in rma.TARGETS.values()}) == len(rma.TARGETS) == 11
     assert "mirror freshness RED on the mirror" in FakeSMTP.sent[-1]["Subject"]
     still = rma.build_email("email_still_red", {"days": 1, "failed_runs": 3},
                             sender="a@example.test", to="b@example.test", target=rma.FRESHNESS)
@@ -669,7 +702,8 @@ def test_red_main_workflow_also_reports_the_jp_kicker():
 def test_a_red_kicker_run_opens_its_own_issue():
     gh = FakeGitHub([_run("failure", "2026-12-04T16:01:30Z")])
     assert _go(gh, "workflow_run", target=rma.KICKER) == 0
-    assert gh.log == [("create", rma.KICKER.title, "owner")]
+    assert _target_log(gh, rma.KICKER) == [("create", rma.KICKER.title, "owner")]
+    assert len(_red_sent(gh)) == 1
     assert gh.read == ("jp-kicker.yml", None)
     assert "JP kicker RED on main" in FakeSMTP.sent[-1]["Subject"]
     assert "never red" in rma.KICKER.why       # a correct skip is not what this reports
@@ -701,17 +735,22 @@ def test_a_morning_outside_window_run_never_closes_the_kicker_issue(event):
         assert any(e[0] == "comment" and "Still red" in e[2] for e in gh.log), gh.log
 
 
-def test_an_in_window_green_kicker_run_closes_the_issue():
+def test_an_in_window_green_kicker_run_asks_a_person_to_check_and_close():
+    """Manual close (M+3): an in-window green after the reported red never
+    closes the issue; it sends one check-and-close request."""
     healed = _krun("success", "2026-11-09T23:10:00Z", "d" * 40)          # inside, and after the red
-    gh = FakeGitHub([KICK_MORNING, healed, KICK_RED], issue=_kicker_issue())
+    gh = FakeGitHub([KICK_MORNING, healed, KICK_RED],
+                    issue=dict(_kicker_issue(), body=_naming(rma.KICKER, KICK_RED)))
     assert _go(gh, "workflow_run", target=rma.KICKER) == 0
-    assert ("close", 5) in gh.log
+    assert not any(e[0] == "close" for e in gh.log), gh.log
+    assert _checks(gh) == [("pending", healed["html_url"]), ("sent", healed["html_url"])]
+    assert [m["Subject"] for m in FakeSMTP.sent] == ["talea JP kicker green on main: check and close the issue"]
 
 
 def test_a_red_kicker_run_counts_at_any_hour():
     gh = FakeGitHub([_krun("failure", "2026-11-10T10:00:30Z")])
     assert _go(gh, "workflow_run", target=rma.KICKER) == 0
-    assert gh.log == [("create", rma.KICKER.title, "owner")]
+    assert _target_log(gh, rma.KICKER) == [("create", rma.KICKER.title, "owner")]
 
 
 @pytest.mark.parametrize("run, counts", [
@@ -757,24 +796,41 @@ TUE_GREEN = _rerun("success", "2026-11-09T16:01:20Z", "2026-11-09T16:01:20Z", "c
 MON_RERUN_RED = _rerun("failure", "2026-11-08T16:01:20Z", "2026-11-09T20:30:00Z", "b" * 40)
 
 
-def test_an_in_window_rerun_after_a_newer_failure_is_where_it_ran_green():
-    """Review, round 2: runs were ordered by creation, so a green re-run of
-    Monday's run after Tuesday's failure stood BEHIND that failure and the
-    issue stayed red. Placed by its attempt's start, it is the newest: green."""
-    gh = FakeGitHub([TUE_RED, MON_RERUN_GREEN], issue=_kicker_issue())
-    assert _go(gh, "workflow_run", target=rma.KICKER) == 0
-    assert ("close", 5) in gh.log
+BY_ATTEMPT = [rma.KICKER, rma.TOKEN_ROUTE]
 
 
-def test_a_red_rerun_after_a_newer_green_run_is_red():
+def _issue_of(target) -> dict:
+    return {"number": 5, "title": target.title, "html_url": "https://example.test/issues/5",
+            "created_at": "2026-11-09T16:05:00Z"}
+
+
+def test_exactly_the_kicker_and_the_token_route_check_are_placed_by_attempt():
+    assert sorted(k for k, t in rma.TARGETS.items() if t.by_attempt) == ["kicker", "token-route"]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_an_in_window_rerun_after_a_newer_failure_is_where_it_ran_green(target):
+    """Review, round 2 (and the token-route check's round 1): runs
+    were ordered by creation, so a green re-run of Monday's run after
+    Tuesday's failure stood BEHIND that failure and the issue stayed red.
+    Placed by its attempt's start, it is the newest: green (and, with the
+    manual close, a check-and-close request, never a close)."""
+    gh = FakeGitHub([TUE_RED, MON_RERUN_GREEN], issue=dict(_issue_of(target), body=_naming(target, TUE_RED)))
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert _checks(gh)[-1] == ("sent", MON_RERUN_GREEN["html_url"])
+    assert not any(e[0] == "close" for e in gh.log)
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_red_rerun_after_a_newer_green_run_is_red(target):
     gh = FakeGitHub([TUE_GREEN, MON_RERUN_RED])
-    assert _go(gh, "workflow_run", target=rma.KICKER) == 0
-    assert gh.log == [("create", rma.KICKER.title, "owner")]
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert _target_log(gh, target) == [("create", target.title, "owner")]
     assert "2026-11-09T20:30:00Z" in FakeSMTP.sent[-1].get_content()      # the attempt's time
 
 
 def test_other_targets_keep_the_creation_order():
-    """Only the kicker is placed by attempt: CI's state is what it always was."""
+    """Only the targets placed by attempt are: CI's state is what it always was."""
     gh = FakeGitHub([TUE_RED, MON_RERUN_GREEN])
     assert _go(gh, "workflow_run") == 0
     assert gh.log == [("create", rma.CI.title, "owner")]
@@ -805,7 +861,7 @@ def test_a_kicker_module_that_cannot_load_keeps_the_issue_and_fails_red_main(mon
     assert "jp_kicker.py could not be loaded (SyntaxError)" in capsys.readouterr().out
     gh = FakeGitHub([_krun("failure", "2026-11-10T10:00:30Z")])
     assert _go(gh, "workflow_run", target=rma.KICKER) == 1
-    assert gh.log == [("create", rma.KICKER.title, "owner")]
+    assert _target_log(gh, rma.KICKER) == [("create", rma.KICKER.title, "owner")]
 
 
 def _attempt(conclusion: str, started: str, attempt, run_id: int = 77, sha: str = "a" * 40) -> dict:
@@ -817,40 +873,66 @@ def _attempt(conclusion: str, started: str, attempt, run_id: int = 77, sha: str 
     return r
 
 
-def _kicker_event(tmp_path, wr: dict) -> dict:
+def _kicker_event(tmp_path, wr: dict, target=rma.KICKER) -> dict:
     event = tmp_path / "event.json"
-    event.write_text(rma.json.dumps({"workflow_run": dict(wr, path=".github/workflows/jp-kicker.yml",
+    event.write_text(rma.json.dumps({"workflow_run": dict(wr, path=f".github/workflows/{target.workflow}",
                                                           repository={"full_name": "o/r"})}))
     env = {"GITHUB_EVENT_NAME": "workflow_run", "GITHUB_EVENT_PATH": str(event), "GITHUB_REPOSITORY": "o/r"}
-    return rma.triggering_run(env, rma.KICKER, None)
+    return rma.triggering_run(env, target, None)
 
 
-def test_a_fresh_failure_hidden_behind_a_stale_listed_success_is_red(tmp_path):
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_fresh_failure_hidden_behind_a_stale_listed_success_is_red(tmp_path, target):
     """Agreed fix (C1, 2026-12-04): GitHub's listing can still show attempt 1
     (green) when attempt 2 of the same run completes red. The event carries the
     same URL, so it used to be dropped as "already listed", and the failure was
     never seen. Now the event's newer attempt wins."""
     listed = _attempt("success", "2026-11-09T16:01:20Z", 1)
-    trigger = _kicker_event(tmp_path, _attempt("failure", "2026-11-09T21:00:00Z", 2))
+    trigger = _kicker_event(tmp_path, _attempt("failure", "2026-11-09T21:00:00Z", 2), target)
     assert trigger["run_attempt"] == 2 and trigger["run_started_at"] == "2026-11-09T21:00:00Z"
     gh = FakeGitHub([listed])
-    assert _go(gh, "workflow_run", target=rma.KICKER, trigger=trigger) == 0
-    assert gh.log == [("create", rma.KICKER.title, "owner")]
+    assert _go(gh, "workflow_run", target=target, trigger=trigger) == 0
+    assert _target_log(gh, target) == [("create", target.title, "owner")]
+    assert len(_rerun_issues(gh, target)) == 1          # and the re-run itself is told (C1)
 
 
-def test_a_stale_event_never_beats_a_newer_listed_attempt(tmp_path):
+def _target_log(gh, target):
+    """The log without C1's re-run notices (told by their own tests) and
+    without the red email's delivery records (told by the manual-close tests)."""
+    return [e for e in gh.log if not (e[0] == "create" and e[1].startswith(f"A re-run of {target.workflow}"))
+            and not (e[0] == "comment" and (e[2] == rma.RERUN_SENT or e[2].startswith(rma.RED_SENT_HEAD)))]
+
+
+def _red_sent(gh):
+    """The red email's delivery records red-main posted."""
+    return [e[2] for e in gh.log if e[0] == "comment" and e[2].startswith(rma.RED_SENT_HEAD)]
+
+
+def _naming(target, *runs) -> str:
+    """An incident body naming these runs in failed-run lines, as red-main writes them."""
+    return "\n".join(f"- {rma.red_line(target, r)}" for r in runs)
+
+
+def _checks(gh):
+    """The check-and-close records red-main posted, as (kind, green URL)."""
+    return [(m.group(1), m.group(2)) for e in gh.log if e[0] == "comment"
+            and (m := rma._CHECK.fullmatch(e[2]))]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_stale_event_never_beats_a_newer_listed_attempt(tmp_path, target):
     """The twin: the listing already shows attempt 3 (green); the event is
     attempt 2's (red), delivered late. The listed attempt wins: nothing opens."""
     listed = _attempt("success", "2026-11-09T22:00:00Z", 3)
-    trigger = _kicker_event(tmp_path, _attempt("failure", "2026-11-09T21:00:00Z", 2))
+    trigger = _kicker_event(tmp_path, _attempt("failure", "2026-11-09T21:00:00Z", 2), target)
     gh = FakeGitHub([listed])
-    assert _go(gh, "workflow_run", target=rma.KICKER, trigger=trigger) == 0
-    assert gh.log == []
+    assert _go(gh, "workflow_run", target=target, trigger=trigger) == 0
+    assert _target_log(gh, target) == []
 
 
 @pytest.mark.parametrize("listed_attempt, event_attempt, event_wins", [
     (1, 2, True), (2, 2, True), (3, 2, False),
-    (None, 2, True), (2, None, True), ("2", 1, True), (True, 1, True),
+    (None, 2, True), (2, None, False), ("2", 1, True), (True, 1, True),   # M.7: unknown never beats 2
 ])
 def test_reconcile_attempt_rule(listed_attempt, event_attempt, event_wins):
     listed = _attempt("success", "2026-11-09T16:01:20Z", listed_attempt)
@@ -1664,3 +1746,1560 @@ def test_red_main_workflow_also_reports_the_push_times_run():
     step = text.split("- name: Report the receipt push times (issue + email)", 1)[1]
     assert "if: ${{ always() && !inputs.drill }}" in step.split("run:", 1)[0]
     assert "run: uv run --no-project python scripts/red_main_alert.py --target push-times" in step
+
+
+# --- the eleventh target: the token-route freshness check (token-route-freshness.yml) ---
+
+def test_red_main_workflow_also_reports_the_token_route_freshness():
+    """Both halves of the wiring, as for the kicker: triggered by the check's
+    runs (by its `name:`), and a step that reads them, each key at its exact
+    column."""
+    name = re.search(r"^name:\s*(\S+)\s*$",
+                     private_file(".github/workflows/token-route-freshness.yml").read_text(), re.M).group(1)
+    text = private_file(".github/workflows/red-main.yml").read_text()
+    listed = re.search(r"workflow_run:\s*\n\s*workflows: \[([^\]]*)\]", text).group(1)
+    assert name in [w.strip() for w in listed.split(",")]
+    step, indent = _step_alone(text, "Report the token-route freshness (issue + email)")
+    key = " " * (indent + 2)
+    var = key + "  "
+    assert re.search(rf"^{key}if: \$\{{\{{ always\(\) && !inputs\.drill \}}\}}[ ]*$", step, re.M), step
+    assert re.search(rf"^{key}run: uv run --no-project python scripts/red_main_alert\.py "
+                     rf"--target token-route[ ]*$", step, re.M), step
+    for secret in ("ALERT_SMTP_USER", "ALERT_SMTP_PASSWORD", "ALERT_EMAIL_TO"):
+        assert re.search(rf"^{var}{secret}: \$\{{\{{ secrets\.{secret} \}}\}}[ ]*$", step, re.M), secret
+    assert rma.TARGETS["token-route"] is rma.TOKEN_ROUTE
+    assert rma.TOKEN_ROUTE.workflow == "token-route-freshness.yml"
+
+
+def test_a_red_token_route_run_opens_its_own_issue_and_says_what_red_means():
+    gh = FakeGitHub([_run("failure", "2026-12-06T12:23:40Z")])
+    assert _go(gh, "workflow_run", target=rma.TOKEN_ROUTE) == 0
+    assert _target_log(gh, rma.TOKEN_ROUTE) == [("create", rma.TOKEN_ROUTE.title, "owner")]
+    assert gh.read == ("token-route-freshness.yml", None)
+    assert "token-route freshness RED on main" in FakeSMTP.sent[-1]["Subject"]
+    body = rma.build_email("email_still_red", {"days": 1, "failed_runs": 2}, sender="a@example.test",
+                           to="b@example.test", target=rma.TOKEN_ROUTE).get_content()
+    assert "STALE (exit 1)" in body and "CANNOT JUDGE (exit 2)" in body
+    assert "most recent Sunday whose 13:00 Madrid has passed" in body
+    assert "the server's journal has the reason" in body
+    assert "A failed step before the check" in body
+    assert "red-main never closes this issue: a person checks a green run and closes it" in body
+
+
+def test_a_green_token_route_run_asks_for_a_check_and_close():
+    red = _krun("failure", "2026-12-06T12:23:40Z")
+    issue = {"number": 9, "title": rma.TOKEN_ROUTE.title, "html_url": "https://example.test/issues/9",
+             "body": _naming(rma.TOKEN_ROUTE, red)}
+    gh = FakeGitHub([_krun("success", "2026-12-07T12:23:40Z"), red], issue)
+    assert _go(gh, "workflow_run", target=rma.TOKEN_ROUTE) == 0
+    assert [e[0] for e in gh.log] == ["comment", "comment"] and [k for k, _ in _checks(gh)] == ["pending", "sent"]
+    assert FakeSMTP.sent[-1]["Subject"] == "talea token-route freshness green on main: check and close the issue"
+
+
+def test_token_route_target_is_selectable_and_reads_this_repo(monkeypatch):
+    seen = {}
+
+    def fake_run(gh, env, *, event, drill=False, target=None, watch_repo=None, trigger=None):
+        seen.update(target=target, watch_repo=watch_repo)
+        return 0
+    monkeypatch.setattr(rma, "run", fake_run)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    assert rma.main(["--target", "token-route"]) == 0
+    assert seen == {"target": rma.TOKEN_ROUTE, "watch_repo": None}
+
+
+def test_the_token_route_alert_names_the_triggering_commit_and_where_the_judged_one_is():
+    """Review, the token-route check's round 1: the check judges main as it is when it runs (B),
+    not the commit its run was created at (A). Every message names A as the
+    triggering commit and points to the run log's "main at" line for B."""
+    t = rma.TOKEN_ROUTE
+    red = _run("failure", "2026-12-06T12:23:40Z", "a" * 40)
+    gh = FakeGitHub([red])
+    assert _go(gh, "workflow_run", target=t) == 0
+    assert '(triggering commit `aaaaaaa`; the run log\'s "main at" line names the commit judged, if the run got that far)' \
+        in gh.filed[-1]["body"]
+    first = FakeSMTP.sent[-1]
+    assert first["Subject"].endswith("— triggering commit aaaaaaa")
+    assert ('(triggering commit aaaaaaa; the run log\'s "main at" line names the commit judged, if the run got that far).'
+            in first.get_content())
+    red, green = _krun("failure", "2026-12-06T12:23:40Z", "a" * 40), _krun("success", "2026-12-07T12:23:40Z", "b" * 40)
+    gh = FakeGitHub([green, red], issue=dict(_issue_of(t), body=_naming(t, red)))
+    assert _go(gh, "workflow_run", target=t) == 0
+    assert '(triggering commit `aaaaaaa`; the run log' in gh.filed[-1]["body"]
+    green_mail = FakeSMTP.sent[-1]
+    assert green_mail["Subject"] == "talea token-route freshness green on main: check and close the issue"
+    assert ('(triggering commit bbbbbbb; the run log\'s "main at" line names the commit judged, '
+            'if the run got that far)') in green_mail.get_content(), "the check-and-close email points there too"
+    assert "a run that failed before it identified main has no such line" in t.why
+    assert '"main at"' in t.why and "the one that triggered the run" in t.why
+
+
+def test_every_other_target_keeps_its_commit_wording():
+    for key, t in rma.TARGETS.items():
+        if key == "token-route":
+            continue
+        assert (t.commit_word, t.commit_note) == ("commit", ""), key
+        green = rma.build_email("email_green", {"sha": "c" * 40, "run_url": "R", "issue_url": "I"},
+                                sender="a@example.test", to="b@example.test", target=t).get_content()
+        assert green.splitlines()[:4] == [f"{t.subject} is green again. Nothing to do.", "  R", "", "Closed: I"], key
+        assert rma._commit(t, "c" * 40, "`") == "(commit `ccccccc`)"
+        assert rma._green_at(t, "c" * 40, "U") == "Green again at `ccccccc`: U"
+
+
+def test_a_late_token_route_report_names_the_triggering_commit_too():
+    """The late path (register T-38): a red run a newer green one hid before
+    red-main read it is reported in one batch, with the same words; with the
+    manual close the issue stays open and the green asks for a check and close."""
+    t = rma.TOKEN_ROUTE
+    red = _krun("failure", "2026-12-06T12:23:40Z", "a" * 40)
+    green = _krun("success", "2026-12-06T13:10:00Z", "b" * 40)
+    gh = FakeGitHub([green, red])
+    assert _go(gh, "workflow_run", target=t) == 0
+    assert '(triggering commit `aaaaaaa`; the run log\'s "main at" line names the commit judged, if the run got that far)' \
+        in gh.filed[-1]["body"]
+    assert not any(e[0] == "close" for e in gh.log)
+    assert [k for k, _ in _checks(gh)] == ["pending", "sent"]
+
+
+# --- C1's detector: a re-run of a run placed by attempt (kicker, token-route) ---
+
+def _rerun_issues(gh, target):
+    return [e for e in gh.log if e[0] == "create" and e[1].startswith(f"A re-run of {target.workflow}")]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_listed_re_run_is_told_once_with_no_target_issue_open(target, capsys):
+    """Agreed for the token-route check's round 3 (Codex): a re-run breaks C1,
+    and red-main cannot vouch for the target's issue after one. It is told
+    even while everything is green and no target issue is open: its own
+    issue, titled by the run and the attempt, and one email."""
+    green = _attempt("success", "2026-11-09T21:00:00Z", 2)
+    gh = FakeGitHub([green])
+    assert _go(gh, "workflow_run", target=target) == 0
+    title = rma.rerun_title(target, green["html_url"], 2)
+    assert title == f"A re-run of {target.workflow}, which INFRA.md forbids (C1): run 77, attempt 2"
+    assert target.title not in title, "the title says nothing of the target's state"
+    assert gh.log == [("create", title, "owner"), ("comment", 7, rma.RERUN_SENT)]
+    mail = FakeSMTP.sent[-1]
+    assert mail["Subject"] == f"talea {target.name}: a run was re-run (attempt 2), which INFRA.md forbids (C1)"
+    body = mail.get_content()
+    assert green["html_url"] in body and f"a run of {target.workflow} is at attempt 2" in body.lower()
+    assert "never Re-run" in body
+    assert f"C1 broken: {green['html_url']} is at attempt 2" in capsys.readouterr().out
+    assert [c["body"] for c in gh.filed[-1]["comments"]] == [rma.RERUN_SENT], "the delivery is recorded"
+    # told once: the next pass finds its issue, with the delivery recorded, and does nothing
+    FakeSMTP.sent.clear()
+    gh2 = FakeGitHub([green], filed=[{"title": title, "number": 9, "closed_at": None, "user": BOT,
+                                      "comments": [_bot("seen, thanks", login="owner"), _bot(rma.RERUN_SENT)]}])
+    assert _go(gh2, "schedule", target=target) == 0
+    assert gh2.log == [] and FakeSMTP.sent == []
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_re_run_known_only_from_the_completion_event_is_told(target, tmp_path):
+    """The completion payload's run is not in the listed history at all (an
+    old run beyond the pages read): it is still told."""
+    listed = _attempt("success", "2026-11-09T16:01:20Z", 1, run_id=76, sha="b" * 40)
+    trigger = _kicker_event(tmp_path, _attempt("failure", "2026-11-09T21:00:00Z", 2, run_id=12), target)
+    gh = FakeGitHub([listed])
+    _go(gh, "workflow_run", target=target, trigger=trigger)
+    assert [e[1] for e in _rerun_issues(gh, target)] == [
+        rma.rerun_title(target, "https://example.test/runs/12", 2)]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_both_the_event_and_the_listed_row_are_read_before_reconciliation(target, tmp_path):
+    """reconcile_attempt drops the stale event (attempt 2) for the listed row
+    (attempt 3), or the listed row for the event: the detector reads both
+    first, and tells the highest attempt seen."""
+    listed = _attempt("success", "2026-11-09T22:00:00Z", 3)
+    trigger = _kicker_event(tmp_path, _attempt("failure", "2026-11-09T21:00:00Z", 2), target)
+    gh = FakeGitHub([listed])
+    assert _go(gh, "workflow_run", target=target, trigger=trigger) == 0
+    assert [e[1] for e in _rerun_issues(gh, target)] == [
+        rma.rerun_title(target, listed["html_url"], 3)]
+    # the event newer than a stale listed row (attempt 1): the event's attempt is told
+    listed = _attempt("success", "2026-11-09T16:01:20Z", 1)
+    trigger = _kicker_event(tmp_path, _attempt("failure", "2026-11-09T21:00:00Z", 2), target)
+    gh = FakeGitHub([listed])
+    _go(gh, "workflow_run", target=target, trigger=trigger)
+    assert [e[1] for e in _rerun_issues(gh, target)] == [
+        rma.rerun_title(target, listed["html_url"], 2)]
+
+
+def test_reruns_reads_whole_attempts_above_one_only():
+    rows = [_attempt("success", "2026-11-09T16:01:20Z", a, run_id=n)
+            for n, a in enumerate([None, 1, 2, "3", True, 2.0, 4], start=1)]
+    assert rma.reruns(rows, None) == [("https://example.test/runs/3", 2, "2026-11-09T16:01:20Z"),
+                                      ("https://example.test/runs/7", 4, "2026-11-09T16:01:20Z")]
+    assert rma.reruns([], None) == []
+    no_url = dict(_attempt("success", "2026-11-09T16:01:20Z", 5), html_url=None)
+    assert rma.reruns([no_url], None) == []
+
+
+def test_targets_placed_by_creation_never_report_re_runs():
+    gh = FakeGitHub([_attempt("success", "2026-11-09T21:00:00Z", 2)])
+    assert _go(gh, "workflow_run") == 0               # CI
+    assert gh.log == []
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_re_run_that_cannot_be_filed_fails_red_main_and_the_target_is_still_judged(target, capsys):
+    class Refusing(FakeGitHub):
+        def issues_since(self, title, since):
+            if title.startswith("A re-run of"):
+                raise RuntimeError("boom")
+            return super().issues_since(title, since)
+    red = _attempt("failure", "2026-11-09T21:00:00Z", 2)
+    gh = Refusing([red])
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert _target_log(gh, target) == [("create", target.title, "owner")]      # the target's own alert still went
+    assert "could not be filed (RuntimeError)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_failed_re_run_email_fails_red_main(target, monkeypatch):
+    sent = []
+
+    def fake_notify(kind, facts, env, **kw):
+        sent.append(kind)
+        return kind != "email_rerun"
+    monkeypatch.setattr(rma, "notify", fake_notify)
+    gh = FakeGitHub([_attempt("success", "2026-11-09T21:00:00Z", 2)])
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert sent == ["email_rerun"]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_re_run_is_not_told_again_once_the_7_days_have_passed(target):
+    """Both readers, round 3: the issues were looked up over red-main's 7 days
+    only, while a run stays listed far longer (about a month of kicker runs),
+    so the same re-run was told again about every 7 days. They are looked up
+    from the run's own creation: run 77 (created 11-01), attempt 2, told on
+    11-02, is not told again on 11-10 (NOW)."""
+    created = "2026-11-01T16:01:20Z"
+    row = dict(_attempt("success", "2026-11-02T09:00:00Z", 2), created_at=created)
+    title = rma.rerun_title(target, row["html_url"], 2)
+    told = {"title": title, "number": 9, "created_at": "2026-11-02T09:05:00Z", "user": BOT,
+            "closed_at": None, "updated_at": "2026-11-02T09:05:00Z", "comments": [_bot(rma.RERUN_SENT)]}
+    assert NOW - rma._at(told["updated_at"]) > timedelta(days=rma.LOOKBACK_DAYS), "past the window"
+    class Recording(FakeGitHub):
+        def issues_since(self, title, since):
+            self.asked = getattr(self, "asked", {}) | {title: since}
+            return super().issues_since(title, since)
+    gh = Recording([row], filed=[told])
+    assert _go(gh, "schedule", target=target) == 0
+    assert _rerun_issues(gh, target) == []
+    assert gh.asked[title] == rma._at(created), "looked up from the run's own creation"
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_re_run_email_with_no_email_setup_fails_red_main(target, capsys):
+    """Codex, round 3: the re-run email is required. With the ALERT_* secrets
+    missing it was skipped quietly, red-main stayed green, and the filed issue
+    then kept it from ever being sent."""
+    gh = FakeGitHub([_attempt("success", "2026-11-09T21:00:00Z", 2)])
+    env = {k: v for k, v in ENV.items() if not k.startswith("ALERT_")}
+    assert _go(gh, "workflow_run", env=env, target=target) == 1
+    assert len(_rerun_issues(gh, target)) == 1
+    assert "EMAIL-NOT-CONFIGURED" in capsys.readouterr().out
+    assert not gh.filed[-1].get("comments"), "nothing delivered, nothing recorded"
+    # Codex, round 4: the email is retried. Email restored: the next pass reuses
+    # the issue (no second one), sends the email and records it; then it is told.
+    FakeSMTP.sent.clear()
+    gh.log.clear()
+    assert _go(gh, "schedule", target=target) == 0
+    assert _rerun_issues(gh, target) == [], "no duplicate issue"
+    assert [m["Subject"] for m in FakeSMTP.sent] == [
+        f"talea {target.name}: a run was re-run (attempt 2), which INFRA.md forbids (C1)"]
+    assert [c["body"] for c in gh.filed[-1]["comments"]] == [rma.RERUN_SENT]
+    assert "never recorded as sent; sending it now" in capsys.readouterr().out
+    FakeSMTP.sent.clear()
+    gh.log.clear()
+    assert _go(gh, "schedule", target=target) == 0
+    assert gh.log == [] and FakeSMTP.sent == []
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_an_event_without_a_url_does_not_hide_a_listed_re_run(target, tmp_path):
+    """Codex's lost-URL case (M+3; it replaces the event-with-no-attempt
+    fixture, which M.7 no longer lets win): the listed row has the URL at
+    attempt 2; the completion event has the same id and attempt 2 but no
+    html_url. The event wins the reconciliation (an equal attempt) and the
+    merged row has no URL, so a detector run after reconcile_attempt would
+    skip it. Read first, the listed row's attempt is told."""
+    listed = _attempt("success", "2026-11-09T21:00:00Z", 2)
+    trigger = _kicker_event(tmp_path, dict(_attempt("success", "2026-11-09T21:00:00Z", 2), html_url=None), target)
+    assert trigger["html_url"] is None and trigger["id"] == listed["id"]
+    runs, _ = rma.reconcile_attempt([listed], trigger)
+    assert runs[0]["html_url"] is None, "the reconciliation alone would lose it"
+    assert rma.reruns(runs, None) == []
+    gh = FakeGitHub([listed])
+    assert _go(gh, "workflow_run", target=target, trigger=trigger) == 0
+    assert [e[1] for e in _rerun_issues(gh, target)] == [rma.rerun_title(target, listed["html_url"], 2)]
+
+
+def test_a_re_run_whose_creation_cannot_be_read_is_looked_up_over_the_7_days():
+    seen = {}
+
+    class Recording(FakeGitHub):
+        def issues_since(self, title, since):
+            seen[title] = since
+            return super().issues_since(title, since)
+    gh = Recording([])
+    since = NOW - timedelta(days=rma.LOOKBACK_DAYS)
+    for created in ("garbled", None):
+        assert rma.report_reruns(gh, ENV, [("https://example.test/runs/5", 2, created)],
+                                 target=rma.KICKER, owner="owner", since=since, now=NOW,
+                                 _smtp=FakeSMTP)
+        assert seen[rma.rerun_title(rma.KICKER, "https://example.test/runs/5", 2)] == since
+        gh.filed.clear()
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_delivery_that_cannot_be_recorded_fails_red_main_and_is_sent_again(target, capsys):
+    class NoComment(FakeGitHub):
+        def comment(self, number, body):
+            raise OSError("comments down")
+    gh = NoComment([_attempt("success", "2026-11-09T21:00:00Z", 2)])
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert "sent but could not be recorded (OSError)" in capsys.readouterr().out
+    assert len(FakeSMTP.sent) == 1
+    assert _go(gh, "schedule", target=target) == 1
+    assert len(FakeSMTP.sent) == 2 and len(_rerun_issues(gh, target)) == 1
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_comments_that_cannot_be_read_fail_red_main_and_send_nothing(target, capsys):
+    title = rma.rerun_title(target, "https://example.test/runs/77", 2)
+
+    class Unreadable(FakeGitHub):
+        def issue_comments(self, number):
+            raise rma.HistoryCut("the comments of issue 9")
+    gh = Unreadable([_attempt("success", "2026-11-09T21:00:00Z", 2)],
+                    filed=[{"title": title, "number": 9, "closed_at": None, "user": BOT}])
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert FakeSMTP.sent == [] and _rerun_issues(gh, target) == []
+    assert "could not be filed (HistoryCut)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+@pytest.mark.parametrize("comment", [
+    _bot(rma.RERUN_SENT, login="owner"),                     # a person's look-alike
+    _bot(rma.RERUN_SENT, edited=True),                       # red-main's, but edited
+    _bot(rma.RERUN_SENT + " (and more)"),                    # not the exact record
+    _bot(rma.RERUN_SENT[:-1]),                               # a prefix of it
+    {"body": rma.RERUN_SENT, "user": None, "created_at": None, "updated_at": None},
+], ids=["person", "edited", "longer", "prefix", "no author"])
+def test_only_red_main_s_own_unedited_exact_record_counts_as_delivered(target, comment):
+    """Both readers, round 5: the marker was matched on its text alone. Now as
+    the schedules target's records (_record): red-main's login, never edited,
+    and exactly RERUN_SENT. Anything else: the email is sent and recorded."""
+    row = _attempt("success", "2026-11-09T21:00:00Z", 2)
+    title = rma.rerun_title(target, row["html_url"], 2)
+    gh = FakeGitHub([row], filed=[{"title": title, "number": 9, "closed_at": None, "user": BOT,
+                                   "html_url": "https://example.test/issues/9", "comments": [comment]}])
+    assert _go(gh, "schedule", target=target) == 0
+    assert len(FakeSMTP.sent) == 1 and _rerun_issues(gh, target) == []
+    assert gh.log[-1] == ("comment", 9, rma.RERUN_SENT)
+
+
+def _pending(target, run_id: int = 12, attempt: int = 2, **kw) -> dict:
+    """A re-run issue red-main filed earlier whose email never went."""
+    return {"title": rma.rerun_title(target, f"https://example.test/runs/{run_id}", attempt),
+            "number": 9, "closed_at": None, "user": BOT, "html_url": "https://example.test/issues/9",
+            "updated_at": "2026-11-09T21:05:00Z",
+            "body": f"A run of `{target.workflow}` was re-run: https://example.test/runs/{run_id} ...", **kw}
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+@pytest.mark.parametrize("attempt", [2, 3])
+def test_a_pending_email_is_sent_on_a_scheduled_pass_without_the_run_or_its_event(target, attempt, capsys):
+    """Codex, round 5: a re-run seen only in its completion event, whose email
+    failed, was never told: the next scheduled pass has neither the event nor
+    the run. Every pass now reads the target's re-run issues of the last
+    RERUN_PENDING_DAYS and sends any email never recorded. The attempt is the
+    title's (round 6: attempt 3 too); the link is built from this repository
+    and the run id, never taken from the issue's text."""
+    env = {**ENV, **REPO_ENV}
+    gh = FakeGitHub([_attempt("success", "2026-11-09T22:00:00Z", 1, run_id=76)],
+                    filed=[_pending(target, attempt=attempt)])
+    assert _go(gh, "schedule", env=env, target=target) == 0
+    assert [m["Subject"] for m in FakeSMTP.sent] == [
+        f"talea {target.name}: a run was re-run (attempt {attempt}), which INFRA.md forbids (C1)"]
+    body = FakeSMTP.sent[-1].get_content()
+    assert "https://github.com/o/r/actions/runs/12" in body and "example.test/runs" not in body
+    assert gh.log == [("comment", 9, rma.RERUN_SENT)], "no new issue; the delivery recorded"
+    assert gh.titled_since == NOW - timedelta(days=rma.RERUN_PENDING_DAYS)
+    assert "issues/9's C1 email was never recorded as sent; sending it now" in capsys.readouterr().out
+    FakeSMTP.sent.clear()
+    gh.log.clear()
+    assert _go(gh, "schedule", env=env, target=target) == 0
+    assert FakeSMTP.sent == [] and gh.log == []
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_person_s_look_alike_issue_is_never_trusted(target):
+    """Codex, round 6: an issue a person opened with a matching title (and a
+    link to another host in its body) makes red-main send nothing and fail
+    nothing; and it never stands in for red-main's own issue either."""
+    env = {**ENV, **REPO_ENV}
+    fake = _pending(target, user={"login": "someone"}, body="https://evil.example/actions/runs/12")
+    gh = FakeGitHub([], filed=[fake])
+    assert _go(gh, "schedule", env=env, target=target) == 0
+    assert FakeSMTP.sent == [] and gh.log == []
+    # the run itself listed at that attempt: the look-alike is not "already told"
+    row = _attempt("success", "2026-11-09T21:00:00Z", 2, run_id=12)
+    gh = FakeGitHub([row], filed=[dict(fake, title=rma.rerun_title(target, row["html_url"], 2),
+                                       comments=[_bot(rma.RERUN_SENT)])])
+    assert _go(gh, "schedule", env=env, target=target) == 0
+    assert len(_rerun_issues(gh, target)) == 1 and len(FakeSMTP.sent) == 1
+
+
+def test_a_body_link_to_another_host_is_never_sent():
+    env = {**ENV, **REPO_ENV}
+    gh = FakeGitHub([], filed=[_pending(rma.KICKER, body="see https://evil.example/actions/runs/12")])
+    assert _go(gh, "schedule", env=env, target=rma.KICKER) == 0
+    body = FakeSMTP.sent[-1].get_content()
+    assert "evil.example" not in body and "https://github.com/o/r/actions/runs/12" in body
+
+
+def test_pending_re_run_issues_are_read_per_target():
+    gh = FakeGitHub([], filed=[_pending(rma.KICKER)])
+    assert _go(gh, "schedule", env={**ENV, **REPO_ENV}, target=rma.TOKEN_ROUTE) == 0
+    assert FakeSMTP.sent == [] and gh.log == []
+
+
+@pytest.mark.parametrize("case", ["a garbled title", "a valid-looking tail after a garbled run",
+                                  "a leading zero", "text after the attempt",
+                                  "no repository to link to", "a malformed repository"])
+def test_a_pending_issue_without_a_run_link_fails_red_main_and_sends_nothing(case, capsys):
+    """Codex, round 7: the title is matched WHOLE against rerun_title's format,
+    so ": run 12, attempt unclear; run 99, attempt 2" never names run 99."""
+    env = {**ENV, **REPO_ENV}
+    issue = _pending(rma.KICKER)
+    if case == "a garbled title":
+        issue["title"] = rma.rerun_prefix(rma.KICKER) + "garbled"
+    elif case == "a valid-looking tail after a garbled run":
+        issue["title"] = rma.rerun_prefix(rma.KICKER) + "12, attempt unclear; run 99, attempt 2"
+    elif case == "a leading zero":
+        issue["title"] = rma.rerun_prefix(rma.KICKER) + "012, attempt 2"
+    elif case == "text after the attempt":
+        issue["title"] = rma.rerun_title(rma.KICKER, "https://example.test/runs/12", 2) + " (again)"
+    elif case == "no repository to link to":
+        env = dict(ENV)
+    else:
+        env["GITHUB_REPOSITORY"] = "o/r/../../x"
+    gh = FakeGitHub([], filed=[issue])
+    assert _go(gh, "schedule", env=env, target=rma.KICKER) == 1
+    assert FakeSMTP.sent == []
+    assert "no run id in its title, or no repository to link it to" in capsys.readouterr().out
+
+
+def test_pending_issues_whose_comments_or_listing_cannot_be_read_fail_red_main(capsys):
+    class NoComments(FakeGitHub):
+        def issue_comments(self, number):
+            raise OSError("down")
+    assert _go(NoComments([], filed=[_pending(rma.KICKER)]), "schedule", target=rma.KICKER) == 1
+    assert "could not be read (OSError)" in capsys.readouterr().out
+
+    class NoListing(FakeGitHub):
+        def issues_titled(self, prefix, since):
+            raise rma.HistoryCut("the issues")
+    assert _go(NoListing([]), "schedule", target=rma.KICKER) == 1
+    assert "the re-run issues could not be listed (HistoryCut)" in capsys.readouterr().out
+    assert FakeSMTP.sent == []
+
+
+def test_run_link_is_built_from_the_repository_and_the_id_only():
+    assert rma._run_link({"GITHUB_REPOSITORY": "o/r"}, "12") == "https://github.com/o/r/actions/runs/12"
+    assert rma._run_link({"GITHUB_REPOSITORY": "o/r", "GITHUB_SERVER_URL": "https://ghe.example"}, "5") == \
+        "https://ghe.example/o/r/actions/runs/5"
+    for bad in ("", "o", "o/r/x", "o r/x", None):
+        assert rma._run_link({"GITHUB_REPOSITORY": bad}, "1") is None
+
+
+def test_issues_titled_lists_every_page_by_title_prefix():
+    pages = [[{"title": f"x{k}", "number": k} for k in range(100)],
+             [{"title": "A re-run of jp-kicker.yml, which INFRA.md forbids (C1): run 5, attempt 2", "number": 200},
+              {"title": "JP's kicker is red", "number": 201}]]
+    calls = []
+    gh = rma.GitHub("o/r", "tok")
+    gh.call = lambda method, path, body=None, **kw: calls.append(path) or \
+        pages[int(path.rsplit("page=", 1)[1]) - 1]
+    got = gh.issues_titled(rma.rerun_prefix(rma.KICKER), datetime(2026, 10, 11, tzinfo=timezone.utc))
+    assert [i["number"] for i in got] == [200]
+    assert calls[0] == "/issues?state=all&since=2026-10-11T00:00:00Z&per_page=100&page=1"
+
+
+# --- an email counts as sent only when the operator's address is accepted ---
+
+OPERATOR = ENV["ALERT_EMAIL_TO"]
+
+
+def test_ci_counts_a_refused_operator_address_as_a_failed_email(capsys):
+    """A refusal of the operator's address used to count as sent when the alert
+    account's copy (Cc) was accepted. Every target, every email."""
+    FakeSMTP.refuse = {OPERATOR}
+    assert _go(FakeGitHub(RED_32_DAYS), "workflow_run") == 1
+    assert "refused the operator's address" in capsys.readouterr().out
+    FakeSMTP.refuse = {ENV["ALERT_SMTP_USER"]}            # a refused copy alone still counts as sent
+    assert _go(FakeGitHub(RED_32_DAYS), "workflow_run") == 0
+
+
+def test_a_drill_whose_operator_address_is_refused_fails_and_says_not_sent():
+    """Ops: the drill takes its own branch of run(), so it is tested apart."""
+    FakeSMTP.refuse = {OPERATOR}
+    gh = FakeGitHub([])
+    assert _go(gh, "workflow_dispatch", drill=True) == 1
+    comments = [e[2] for e in gh.log if e[0] == "comment"]
+    assert len(comments) == 1 and comments[0].startswith("Drill email NOT sent")
+    assert gh.log[0][1] == rma.DRILL_TITLE and len(FakeSMTP.sent) == 1
+
+
+def test_a_re_run_email_whose_operator_address_is_refused_is_not_recorded():
+    FakeSMTP.refuse = {OPERATOR}
+    gh = FakeGitHub([_attempt("success", "2026-11-09T21:00:00Z", 2)])
+    assert _go(gh, "workflow_run", target=rma.KICKER) == 1
+    assert not any(e[0] == "comment" and e[2] == rma.RERUN_SENT for e in gh.log)
+
+
+# --- the manual close: targets placed by attempt (design M+3) ---
+# For the kicker and the token-route check red-main never closes the issue and
+# never sends the green email; a person checks a green run and closes it. Each
+# pass writes one batch (one create or one body edit), the red email is retried
+# until red-main's own comment records it, a counted green later than the
+# latest reported red asks for a check and close, a red after that request is
+# reported at once, and the daily schedule sends exactly one reminder.
+
+def _gr(conclusion: str, started: str, run_id: int, attempt=1) -> dict:
+    """A run as GitHub lists it: canonical URL, id, attempt, and explicit times."""
+    return {"id": run_id, "conclusion": conclusion, "created_at": started, "updated_at": started,
+            "run_started_at": started, "run_attempt": attempt, "head_sha": str(run_id).rjust(40, "0"),
+            "html_url": f"https://github.com/o/r/actions/runs/{run_id}"}
+
+
+# One evening, every run inside JP's window (so the kicker counts every green).
+F1 = _gr("failure", "2026-11-09T15:30:00Z", 101)
+G1 = _gr("success", "2026-11-09T16:00:00Z", 102)
+F2 = _gr("failure", "2026-11-09T17:00:00Z", 103)
+G2 = _gr("success", "2026-11-09T18:00:00Z", 104)
+F3 = _gr("failure", "2026-11-09T19:00:00Z", 105)
+G3 = _gr("success", "2026-11-09T20:00:00Z", 106)
+
+
+def _sent_for(*runs) -> dict:
+    return _bot(f"{rma.RED_SENT_HEAD}{' '.join(sorted(rma.run_key(r) for r in runs))}.")
+
+
+def _incident(target, *named, comments=(), delivered=True, created="2026-11-09T15:35:00Z", body=None) -> dict:
+    """The open incident red-main wrote, naming `named` (delivered unless said)."""
+    if body is None:
+        body = f"{_naming(target, *named)}\n<!-- red-main red-pending: {' '.join(rma.run_key(r) for r in named)} -->"
+    return {"number": 5, "title": target.title, "html_url": "https://example.test/issues/5", "user": BOT,
+            "created_at": created, "body": body,
+            "comments": list(comments) + ([_sent_for(*named)] if delivered and named else [])}
+
+
+def _check(kind: str, run: dict) -> dict:
+    return _bot(rma.check_text(kind, run))
+
+
+_KINDS = [("RED again", "email_red_again"), (": more red runs", "email_red_more"),
+          ("still RED", "email_still_red"), ("check and close", "email_check_and_close"),
+          ("awaiting a person's close", "email_still_awaiting_close"), ("needs a person", "email_still_open"),
+          ("re-run", "email_rerun"), (" RED ", "email_red")]
+REMINDERS = {"email_still_red", "email_still_awaiting_close", "email_still_open"}
+
+
+def _sent_kinds() -> list[str]:
+    return [next(k for word, k in _KINDS if word in m["Subject"]) for m in FakeSMTP.sent]
+
+
+def _edits(gh):
+    return [e for e in gh.log if e[0] == "edit"]
+
+
+# A / D: the body names runs by attempt; a run is covered only at its attempt
+
+@pytest.mark.parametrize("text, tagged, untagged, malformed, unknown", [
+    ("U (attempt 2)", {2}, False, False, False),
+    ("U (attempt 2, failure, x)", {2}, False, False, False),
+    ("U (attempt 12)", {12}, False, False, False),
+    ("U (attempt 1)", {1}, False, False, False),
+    ("U", set(), True, False, False),
+    ("U.", set(), True, False, False),
+    ("U. (attempt 2)", set(), True, False, False),
+    ("U (attempt unknown)", set(), False, False, True),
+    ("U (attempt unknown, failure, event)", set(), False, False, True),
+    ("U (attempt unknownish)", set(), False, True, False),
+    ("U (attempt 02)", set(), False, True, False),
+    ("U (attempt 2x)", set(), False, True, False),
+    ("U (attempt two)", set(), False, True, False),
+    ("U (attempt)", set(), False, True, False),
+    ("U (attempt 2) and U", {2}, True, False, False),
+    ("U and U (attempt 2)", {2}, True, False, False),
+    ("U (attempt 3) U (attempt unknown) U (attempt x)", {3}, False, True, True),
+])
+def test_named_attempts_reads_what_follows_each_url(text, tagged, untagged, malformed, unknown):
+    url = "https://github.com/o/r/actions/runs/7"
+    assert rma.named_attempts(text.replace("U", url)) == {
+        url: rma.Named(frozenset(tagged), untagged, malformed, unknown)}
+
+
+@pytest.mark.parametrize("named, attempt, covers", [
+    (rma.Named(frozenset({2}), False, False, False), 2, True),
+    (rma.Named(frozenset({1}), False, False, False), 2, False),
+    (rma.Named(frozenset(), True, False, False), 1, True),
+    (rma.Named(frozenset(), True, False, False), 2, False),         # untagged is attempt 1, not any
+    (rma.Named(frozenset({1}), False, False, False), None, False),
+    (rma.Named(frozenset(), True, False, False), None, True),
+    (rma.Named(frozenset(), False, False, True), None, True),
+    (rma.Named(frozenset(), False, False, True), 1, False),         # unknown never covers a readable attempt
+    (rma.Named(frozenset(), False, True, False), 1, False),         # malformed is not untagged
+    (rma.Named(frozenset(), False, True, False), None, False),
+])
+def test_a_run_is_covered_only_at_its_attempt(named, attempt, covers):
+    assert rma.named_at({"html_url": "U", "run_attempt": attempt}, {"U": named}) is covers
+    assert rma.named_at({"html_url": "U7", "run_attempt": attempt}, {"U": named}) is False
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+@pytest.mark.parametrize("attempt", [1, 2, None])
+def test_every_writer_round_trips(target, attempt):
+    run = _gr("failure", "2026-11-09T17:00:00Z", 103, attempt)
+    line = rma.red_line(target, run)
+    assert rma.named_attempts(line)[run["html_url"]] == (
+        rma.Named(frozenset({attempt}), False, False, False) if attempt else rma.Named(frozenset(), False, False, True))
+    assert rma.named_at(run, rma.named_attempts(line))
+    assert rma.latest_reported_red(f"- Latest failing run: {line}") == (rma._at(run["run_started_at"]), run["html_url"])
+    amb = rma.red_line(target, run, ambiguous=True)
+    assert "(attempt unknown, failure, event)" in amb and rma.named_attempts(amb)[run["html_url"]].unknown
+    assert rma.latest_reported_red(f"- {amb}") is None, "a failure that cannot be placed compares with no green"
+    green = _gr("success", "2026-11-09T18:00:00Z", 104, attempt or 1)
+    for kind in ("pending", "sent"):
+        assert rma.check_records([_check(kind, green)]) == [
+            rma.Check(kind, green["html_url"], str(attempt or 1), rma._at(green["run_started_at"]))]
+    keys = {rma.run_key(run), rma.run_key(run, unknown=True)}
+    assert rma.pending_keys(f"x\n<!-- red-main red-pending: {' '.join(keys)} -->") == keys
+    assert rma.red_sent_keys([_bot(f"{rma.RED_SENT_HEAD}{' '.join(sorted(keys))}.")]) == keys
+
+
+def _old_issue(target, body) -> dict:
+    """A closed issue of the target's title, open well before the streaks here."""
+    return {"title": target.title, "number": 3, "user": BOT, "created_at": "2026-11-08T10:00:00Z",
+            "closed_at": "2026-11-08T11:00:00Z", "updated_at": "2026-11-08T11:00:00Z", "body": body}
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_url_named_at_another_attempt_does_not_cover_a_streak(target):
+    """Mutant: URL-only dedup. An old issue (outside the streak's time) names
+    run 103 at attempt 1; its attempt 2 failed later, in a streak a green
+    ended: that streak is reported."""
+    rerun_red = _gr("failure", "2026-11-09T17:00:00Z", 103, attempt=2)
+    gh = FakeGitHub([G2, rerun_red, G1], filed=[_old_issue(target, f"- {rma.red_line(target, dict(rerun_red, run_attempt=1))}")])
+    assert _go(gh, "schedule", target=target) == 0
+    assert f"{rerun_red['html_url']} (attempt 2," in gh.open_issue(target.title)["body"]
+    # an untagged mention covers attempt 1 only: attempt 1 of the same streak is not reported
+    first = dict(rerun_red, run_attempt=1)
+    gh = FakeGitHub([G2, first, G1], filed=[_old_issue(target, f"see {first['html_url']}")])
+    assert _go(gh, "schedule", target=target) == 0
+    assert gh.open_issue(target.title) is None
+    assert not any(e[0] == "create" and e[1] == target.title for e in gh.log)
+
+
+def test_ci_keeps_the_url_rule_as_the_control():
+    red = _gr("failure", "2026-11-09T17:00:00Z", 103, attempt=2)
+    gh = FakeGitHub([G2, red, G1], filed=[_old_issue(rma.CI, f"- {red['html_url']} (attempt 1, failure)")])
+    assert _go(gh, "schedule") == 0
+    assert gh.log == [] and FakeSMTP.sent == []
+
+
+# M.1: manual close only
+
+def test_decide_in_manual_mode_never_closes():
+    for red in (True, False):
+        for issue_open in (True, False):
+            for event in ("workflow_run", "schedule", "workflow_dispatch"):
+                acts = rma.decide(red=red, issue_open=issue_open, event=event, manual=True)
+                assert "close" not in acts and "email_green" not in acts
+    assert rma.decide(red=True, issue_open=False, event="schedule", manual=True) == ["open", "email_red"]
+    assert rma.decide(red=False, issue_open=True, event="schedule", manual=True) == ["remind"]
+    assert rma.decide(red=False, issue_open=True, event="workflow_run") == ["close", "email_green"]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+@pytest.mark.parametrize("event", ["workflow_run", "schedule"])
+def test_a_green_never_closes_the_incident(target, event):
+    gh = FakeGitHub([G2, F2], issue=_incident(target, F2))
+    assert _go(gh, event, target=target) == 0
+    assert not any(e[0] == "close" for e in gh.log)
+    assert _sent_kinds() == ["email_check_and_close"] + (["email_still_awaiting_close"] if event == "schedule" else [])
+    assert not any("green again" in m["Subject"] for m in FakeSMTP.sent)
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_late_streak_is_reported_and_never_closed(target):
+    gh = FakeGitHub([G2, F2, G1])
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert [e[0] for e in _target_log(gh, target)] == ["create", "comment", "comment"]   # the two check records
+    assert not any(e[0] == "close" for e in gh.log)
+    assert _sent_kinds() == ["email_red", "email_check_and_close"]
+    assert gh.open_issue(target.title) is not None
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_batch_of_summary_size_is_one_open_issue_and_one_red_email(target):
+    runs = []
+    for i in range(5):                       # the evening of 11-08, in JP's window
+        hour = 15 + 2 * i
+        runs += [_gr("failure", f"2026-11-08T{hour}:00:00Z", 200 + 2 * i),
+                 _gr("success", f"2026-11-08T{hour + 1}:00:00Z" if hour < 23 else "2026-11-09T00:00:00Z", 201 + 2 * i)]
+    gh = FakeGitHub(list(reversed(runs)))
+    assert _go(gh, "schedule", target=target) == 0
+    assert [e for e in gh.log if e[0] == "create"] == [("create", target.title, "owner")]
+    assert not any(e[0] == "close" for e in gh.log)
+    assert _sent_kinds() == ["email_red", "email_check_and_close"]
+    assert rma.pending_keys(gh.open_issue(target.title)["body"]) == {f"{200 + 2 * i}@1" for i in range(5)}
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_person_s_close_while_red_opens_a_new_incident(target):
+    closed = dict(_incident(target, F2), closed_at="2026-11-09T17:30:00Z", updated_at="2026-11-09T17:30:00Z")
+    gh = FakeGitHub([F3, F2, G1], filed=[closed])
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert _target_log(gh, target) == [("create", target.title, "owner")]
+    assert _sent_kinds() == ["email_red"]
+
+
+# M.2: one write per pass, one incident per target
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_one_issue_holds_an_older_missed_streak_and_the_current_red(target):
+    gh = FakeGitHub([F2, G1, F1])
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert [e for e in gh.log if e[0] == "create"] == [("create", target.title, "owner")]
+    body = gh.open_issue(target.title)["body"]
+    assert body.count("<!-- red-main red-pending:") == 1 and rma.pending_keys(body) == {"101@1", "103@1"}
+    assert f"- Latest failing run: {F2['html_url']} (attempt 1, failure, " in body
+    assert f"- {F1['html_url']} (attempt 1, failure, " in body
+    assert _sent_kinds() == ["email_red"] and _red_sent(gh) == [f"{rma.RED_SENT_HEAD}101@1 103@1."]
+    assert F1["html_url"] in FakeSMTP.sent[0].get_content() and F2["html_url"] in FakeSMTP.sent[0].get_content()
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_late_streak_is_appended_to_the_open_incident_with_one_edit(target):
+    gh = FakeGitHub([F3, G1, F1], issue=_incident(target, F3, created="2026-11-09T18:30:00Z"))
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert _edits(gh) == [("edit", 5)] and not any(e[0] == "create" for e in gh.log)
+    assert f"- {F1['html_url']} (attempt 1, failure, " in gh.open_issue(target.title)["body"]
+    assert _sent_kinds() == ["email_red_more"] and _red_sent(gh) == [f"{rma.RED_SENT_HEAD}101@1."]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_failed_write_exits_1_and_the_next_pass_writes_the_batch_again(target, capsys):
+    gh = FakeGitHub([F3, G1, F1], issue=_incident(target, F3, created="2026-11-09T18:30:00Z"))
+    gh.edit_fails, gh.batch_comment_fails = OSError("down"), True       # nothing can be written
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert FakeSMTP.sent == [] and _red_sent(gh) == []
+    assert "the batch could not be written (OSError)" in capsys.readouterr().out
+    gh.edit_fails, gh.batch_comment_fails = None, False
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert len(_edits(gh)) == 2 and _sent_kinds() == ["email_red_more"]
+
+    class NoCreate(FakeGitHub):
+        def create_issue(self, title, body, owner, labels=None):
+            raise OSError("down")
+    assert _go(NoCreate([F2]), "workflow_run", target=target) == 1
+    assert len(FakeSMTP.sent) == 1
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_an_incident_that_cannot_be_known_writes_nothing(target):
+    class Cut(FakeGitHub):
+        def open_issue(self, title):
+            raise rma.HistoryCut("the issues")
+    gh = Cut([F2, G1, F1])
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert not any(e[0] == "edit" or (e[0] == "create" and e[1] == target.title) for e in gh.log), gh.log
+
+
+# M.3: the red email is retried until it is delivered
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_failed_red_email_is_delivered_by_a_scheduled_pass_with_no_decisive_run(target):
+    FakeSMTP.fail = True
+    gh = FakeGitHub([F2])
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert _red_sent(gh) == []
+    FakeSMTP.fail, gh.runs = False, []
+    assert _go(gh, "schedule", target=target) == 0
+    assert _sent_kinds() == ["email_red", "email_still_open"]
+    assert _red_sent(gh) == [f"{rma.RED_SENT_HEAD}103@1."]
+    FakeSMTP.sent.clear()
+    assert _go(gh, "workflow_run", target=target) == 0 and FakeSMTP.sent == [], "delivered once"
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_missing_email_settings_record_no_delivery(target, capsys):
+    env = {k: v for k, v in ENV.items() if not k.startswith("ALERT_")}
+    gh = FakeGitHub([F2])
+    assert _go(gh, "workflow_run", env=env, target=target) == 1
+    assert _red_sent(gh) == [] and "EMAIL-NOT-CONFIGURED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_record_for_attempt_1_never_pays_for_attempt_2(target):
+    x1 = _gr("failure", "2026-11-09T17:00:00Z", 103, 1)
+    x2 = _gr("failure", "2026-11-09T19:00:00Z", 103, 2)
+    body = f"{_naming(target, x1, x2)}\n<!-- red-main red-pending: 103@1 103@2 -->"
+    gh = FakeGitHub([x2], issue=_incident(target, body=body, comments=[_sent_for(x1)]))
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert _red_sent(gh) == [f"{rma.RED_SENT_HEAD}103@2."]
+    assert "email_red_more" in _sent_kinds()
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_the_operator_refused_with_the_copy_accepted_is_not_sent(target, capsys):
+    FakeSMTP.refuse = {OPERATOR}
+    gh = FakeGitHub([F2])
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert _red_sent(gh) == []
+    assert "refused the operator's address" in capsys.readouterr().out
+    gh = FakeGitHub([G2, F2], issue=_incident(target, F2))
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert [k for k, _ in _checks(gh)] == ["pending"], "no CHECK_SENT"
+    gh = FakeGitHub([_gr("success", "2026-11-09T18:00:00Z", 104, 2)])
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert not any(e[0] == "comment" and e[2] == rma.RERUN_SENT for e in gh.log), "no RERUN_SENT"
+    FakeSMTP.refuse = {ENV["ALERT_SMTP_USER"]}            # a refused copy alone still counts as sent
+    gh = FakeGitHub([F2])
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert len(_red_sent(gh)) == 1
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+@pytest.mark.parametrize("comment", [
+    _bot(f"{rma.RED_SENT_HEAD}103@1.", login="owner"),
+    _bot(f"{rma.RED_SENT_HEAD}103@1.", edited=True),
+    _bot(f"Re: {rma.RED_SENT_HEAD}103@1."),
+    _bot(f"{rma.RED_SENT_HEAD}103@1"),
+], ids=["person", "edited", "prefixed", "no full stop"])
+def test_a_look_alike_or_edited_red_sent_does_not_count(target, comment):
+    gh = FakeGitHub([F2], issue=_incident(target, F2, comments=[comment], delivered=False))
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert _sent_kinds() == ["email_red"] and _red_sent(gh) == [f"{rma.RED_SENT_HEAD}103@1."]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_legacy_incident_owes_nothing(target):
+    legacy = _incident(target, body=f"{target.subject} is failing.\n\n- Latest failing run: {F2['html_url']}\n"
+                                    "- First red run: 2026-11-09T17:00:00Z (commit `0000000`)")
+    gh = FakeGitHub([F2], issue=legacy)
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert gh.log == [] and FakeSMTP.sent == []
+
+
+# M.4: exactly one reminder on every scheduled pass while the incident is open
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_no_decisive_run_reminds_that_the_incident_is_still_open(target):
+    gh = FakeGitHub([], issue=_incident(target, F2))
+    assert _go(gh, "schedule", target=target) == 0
+    assert _sent_kinds() == ["email_still_open"]
+    assert gh.log == [("comment", 5, "Still open, and it needs a person: no decisive run was read.")]
+    assert _go(gh, "workflow_run", target=target) == 0 and len(FakeSMTP.sent) == 1, "only the schedule reminds"
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_red_incident_reminds_still_red(target):
+    gh = FakeGitHub([F2], issue=_incident(target, F2))
+    assert _go(gh, "schedule", target=target) == 0
+    assert _sent_kinds() == ["email_still_red"] and gh.log[0][2].startswith("Still red — day ")
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_prompted_episode_reminds_awaiting_close_even_after_a_later_green(target):
+    for runs in ([G2, F2], [G3, G2, F2]):
+        FakeSMTP.sent.clear()
+        gh = FakeGitHub(runs, issue=_incident(target, F2, comments=[_check("pending", G2), _check("sent", G2)]))
+        assert _go(gh, "schedule", target=target) == 0
+        assert _sent_kinds() == ["email_still_awaiting_close"] and _checks(gh) == []
+        assert G2["html_url"] in FakeSMTP.sent[0].get_content()
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_legacy_incident_on_a_green_reminds_still_open(target):
+    legacy = _incident(target, body=f"- Latest failing run: {F2['html_url']}\n- First red run: 2026-11-09T17:00:00Z")
+    gh = FakeGitHub([G2, F2], issue=legacy)
+    assert _go(gh, "schedule", target=target) == 0
+    assert _sent_kinds() == ["email_still_open"] and _checks(gh) == []
+    assert "start cannot be read" in FakeSMTP.sent[0].get_content()
+
+
+# M.5: a red after the check-and-close request is reported at once
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_red_after_the_prompt_is_reported_in_the_pass_of_the_next_green(target):
+    """Codex's G1 -> F2 -> G2 case: only G2's alert job runs; F2's streak has
+    already ended. Mutant: the fresh rule on the current streak only."""
+    gh = FakeGitHub([G2, F2, G1, F1], issue=_incident(target, F1, comments=[_check("pending", G1), _check("sent", G1)]))
+    assert _go(gh, "workflow_run", target=target, trigger=G2) == 0
+    assert _edits(gh) == [("edit", 5)]
+    assert f"- {F2['html_url']} (attempt 1, failure, " in gh.open_issue(target.title)["body"]
+    assert _sent_kinds() == ["email_red_again", "email_check_and_close"]
+    assert _red_sent(gh) == [f"{rma.RED_SENT_HEAD}103@1."] and _checks(gh)[-1] == ("sent", G2["html_url"])
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_the_prompted_start_is_read_from_the_record_after_the_green_left_the_listing(target):
+    gh = FakeGitHub([G2, F2], issue=_incident(target, F1, comments=[_check("pending", G1), _check("sent", G1)]))
+    assert _go(gh, "workflow_run", target=target, trigger=G2) == 0
+    assert _sent_kinds()[0] == "email_red_again" and _red_sent(gh) == [f"{rma.RED_SENT_HEAD}103@1."]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_current_fresh_red_inside_the_incident_s_overlap_is_reported_at_once(target):
+    gh = FakeGitHub([F2, G1, F1], issue=_incident(target, F1, comments=[_check("pending", G1), _check("sent", G1)]))
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert _edits(gh) == [("edit", 5)] and _sent_kinds() == ["email_red_again"]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_more_fails_of_a_reported_streak_send_nothing_at_once(target):
+    again = _gr("failure", "2026-11-09T17:30:00Z", 110)
+    gh = FakeGitHub([again, F2, G1], issue=_incident(target, F2))
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert gh.log == [] and FakeSMTP.sent == []
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_before_any_prompt_overlap_with_the_incident_covers(target):
+    gh = FakeGitHub([G2, F2, G1, F1], issue=_incident(target, F1))
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert _edits(gh) == [] and not {"email_red", "email_red_more", "email_red_again"} & set(_sent_kinds())
+
+
+# M.6: the check-and-close request
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_the_prompt_is_sent_once_and_recorded_only_after_delivery(target):
+    FakeSMTP.fail = True
+    gh = FakeGitHub([G2, F2], issue=_incident(target, F2))
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert _checks(gh) == [("pending", G2["html_url"])], "the boundary first; no CHECK_SENT before delivery"
+    FakeSMTP.fail = False
+    gh.log.clear()
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert _checks(gh) == [("sent", G2["html_url"])] and _sent_kinds() == ["email_check_and_close"]
+    mail = FakeSMTP.sent[0].get_content()
+    assert G2["html_url"] in mail and F2["html_url"] in mail and "a person must verify and close" in mail
+    assert rma.check_records(gh.open_issue(target.title)["comments"])[-1].start == rma._at(G2["run_started_at"])
+    FakeSMTP.sent.clear()
+    gh.log.clear()
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert FakeSMTP.sent == [] and gh.log == [], "sent once"
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_lost_check_sent_still_keeps_the_freshness_boundary(target):
+    """M+3: SMTP accepts G1's request but CHECK_SENT cannot be posted; then F2
+    fails and only G2's job runs. CHECK_PENDING's start makes F2 fresh.
+    Mutants: freshness read from CHECK_SENT only; no record before the send."""
+    class NoCheckSent(FakeGitHub):
+        def comment(self, number, body):
+            if body.startswith("red-main: check-and-close sent"):
+                raise OSError("down")
+            super().comment(number, body)
+    gh = NoCheckSent([G1, F1], issue=_incident(target, F1))
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert _sent_kinds() == ["email_check_and_close"] and _checks(gh) == [("pending", G1["html_url"])]
+    gh.runs = [G2, F2, G1, F1]
+    FakeSMTP.sent.clear()
+    gh.log.clear()
+    assert _go(gh, "workflow_run", target=target, trigger=G2) == 1      # G2's CHECK_SENT is lost too
+    assert _edits(gh) == [("edit", 5)] and _sent_kinds()[0] == "email_red_again"
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_check_pending_that_cannot_be_posted_sends_no_request(target, capsys):
+    class NoPending(FakeGitHub):
+        def comment(self, number, body):
+            if body.startswith("red-main: check-and-close pending"):
+                raise OSError("down")
+            super().comment(number, body)
+    gh = NoPending([G2, F2], issue=_incident(target, F2))
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert FakeSMTP.sent == [] and "nothing is sent" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_an_unresolved_check_pending_reminds_still_open_and_is_sent_again(target):
+    class CheckDown(FakeSMTP):
+        def send_message(self, msg):
+            if "check and close" in msg["Subject"]:
+                FakeSMTP.sent.append(msg)
+                raise OSError("refused")
+            return super().send_message(msg)
+    gh = FakeGitHub([G2, F2], issue=_incident(target, F2, comments=[_check("pending", G2)]))
+    assert rma.run(gh, ENV, event="schedule", now=NOW, _smtp=CheckDown, target=target) == 1
+    assert _sent_kinds() == ["email_check_and_close", "email_still_open"] and _checks(gh) == []
+    assert "not yet recorded as delivered" in FakeSMTP.sent[-1].get_content()
+
+
+def test_an_outside_window_green_never_prompts():
+    morning = _gr("success", "2026-11-10T10:00:00Z", 120)
+    gh = FakeGitHub([morning, F2], issue=_incident(rma.KICKER, F2))
+    assert _go(gh, "workflow_run", target=rma.KICKER) == 0
+    assert _checks(gh) == [] and FakeSMTP.sent == []
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_green_whose_start_cannot_be_read_never_prompts(target):
+    gh = FakeGitHub([dict(G2, run_started_at="garbled"), F2], issue=_incident(target, F2))
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert _checks(gh) == [] and FakeSMTP.sent == []
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_green_earlier_than_the_reported_red_never_prompts(target):
+    gh = FakeGitHub([G1], issue=_incident(target, F2))
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert _checks(gh) == [] and FakeSMTP.sent == []
+
+
+# M.7: red evidence is kept when attempts disagree
+
+def _no_attempt(run: dict) -> dict:
+    return {k: v for k, v in run.items() if k != "run_attempt"}
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_listed_numeric_red_stands_against_an_unknown_attempt_success_event(target, tmp_path):
+    listed = _gr("failure", "2026-11-09T17:00:00Z", 103, 2)
+    trigger = _kicker_event(tmp_path, _no_attempt(_gr("success", "2026-11-09T18:00:00Z", 103)), target)
+    assert "run_attempt" not in trigger
+    gh = FakeGitHub([listed])
+    assert _go(gh, "workflow_run", target=target, trigger=trigger) == 0
+    assert _target_log(gh, target) == [("create", target.title, "owner")] and "email_red" in _sent_kinds()
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_failure_event_whose_attempt_cannot_be_read_is_reported_as_ambiguous(target, tmp_path):
+    listed = _gr("success", "2026-11-09T18:00:00Z", 104, 1)
+    trigger = _kicker_event(tmp_path, _no_attempt(_gr("failure", "2026-11-09T19:00:00Z", 104)), target)
+    assert rma.reconcile_attempt([listed], trigger) == ([listed], None), "the listed row is kept"
+    gh = FakeGitHub([listed])
+    assert _go(gh, "workflow_run", target=target, trigger=trigger) == 0
+    body = gh.open_issue(target.title)["body"]
+    assert f"- {listed['html_url']} (attempt unknown, failure, event) — red-main cannot place" in body
+    assert rma.pending_keys(body) == {"104@unknown"} and _red_sent(gh) == [f"{rma.RED_SENT_HEAD}104@unknown."]
+    assert _sent_kinds() == ["email_red"] and _checks(gh) == [], "an ambiguous red is compared with no green"
+    FakeSMTP.sent.clear()
+    gh.log.clear()
+    assert _go(gh, "workflow_run", target=target, trigger=trigger) == 0
+    assert gh.log == [] and FakeSMTP.sent == [], "not reported again"
+
+
+_ATTEMPTS = [None, 0, -1, 1, 2, 3, "2", 2.0, True, "missing"]
+
+
+@pytest.mark.parametrize("listed_attempt", _ATTEMPTS)
+@pytest.mark.parametrize("event_attempt", _ATTEMPTS)
+def test_reconciliation_keeps_the_highest_numeric_attempt(listed_attempt, event_attempt):
+    def row(conclusion, a):
+        r = _gr(conclusion, "2026-11-09T18:00:00Z", 77)
+        if a == "missing":
+            del r["run_attempt"]
+        else:
+            r["run_attempt"] = a
+        return r
+
+    def highest(rows):                          # numeric as attempt_no reads it: a whole number >= 1
+        return max((rma.attempt_no(r) for r in rows if rma.attempt_no(r) is not None), default=None)
+    listed, event = row("success", listed_attempt), row("failure", event_attempt)
+    runs, left = rma.reconcile_attempt([listed], event)
+    assert highest(runs + ([left] if left else [])) == highest([listed, event])
+
+
+def test_an_outside_window_green_re_run_still_files_c1():
+    """Mutant: the detector after the count filter (which drops this run)."""
+    morning = _gr("success", "2026-11-10T10:00:00Z", 77, 2)
+    assert not rma.kicker_run_counts(morning)
+    gh = FakeGitHub([morning])
+    assert _go(gh, "workflow_run", target=rma.KICKER) == 0
+    assert [e[1] for e in _rerun_issues(gh, rma.KICKER)] == [rma.rerun_title(rma.KICKER, morning["html_url"], 2)]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_red_email_that_cannot_be_recorded_fails_red_main_and_is_sent_again(target, capsys):
+    class NoRecord(FakeGitHub):
+        def comment(self, number, body):
+            if body.startswith(rma.RED_SENT_HEAD):
+                raise OSError("down")
+            super().comment(number, body)
+    gh = NoRecord([F2])
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert "the red email was sent but could not be recorded (OSError)" in capsys.readouterr().out
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert _sent_kinds() == ["email_red", "email_red"], "owed until recorded"
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_an_incident_whose_comments_cannot_be_read_fails_red_main_and_the_fault_path_runs(target, capsys):
+    class Unreadable(FakeGitHub):
+        def issue_comments(self, number):
+            raise rma.HistoryCut(f"the comments of issue {number}")
+    gh = Unreadable([F2], issue=_incident(target, F2))
+    assert _go(gh, "schedule", target=target) == 1
+    assert "the alert itself failed (HistoryCut" in capsys.readouterr().out
+    assert FakeSMTP.sent == [] and gh.log == []
+
+
+def test_a_check_record_whose_start_does_not_read_with_a_zone_is_ignored():
+    base = "red-main: check-and-close sent for green https://github.com/o/r/actions/runs/1 (attempt 1) started "
+    assert rma.check_records([_bot(base + "garbled."), _bot(base + "2026-11-09T18:00:00.")]) == []
+    assert len(rma.check_records([_bot(base + "2026-11-09T18:00:00+00:00.")])) == 1
+
+
+def test_an_event_failure_is_ambiguous_only_against_a_numeric_listed_row_that_is_not_red():
+    trigger = _no_attempt(_gr("failure", "2026-11-09T19:00:00Z", 104))
+    assert rma.ambiguous_failure([_gr("failure", "2026-11-09T18:00:00Z", 104, 1)], trigger) is None   # red stands
+    assert rma.ambiguous_failure([_gr("success", "2026-11-09T18:00:00Z", 104, None)], trigger) is None  # event wins
+    assert rma.ambiguous_failure([_gr("success", "2026-11-09T18:00:00Z", 104, 1)], dict(trigger, conclusion="success")) is None
+    assert rma.ambiguous_failure([_gr("success", "2026-11-09T18:00:00Z", 104, 1)], dict(trigger, run_attempt=2)) is None
+    got = rma.ambiguous_failure([_gr("success", "2026-11-09T18:00:00Z", 104, 1)], dict(trigger, html_url=None))
+    assert got["html_url"] == "https://github.com/o/r/actions/runs/104" and got["conclusion"] == "failure"
+
+
+# --- round 1 (Codex and the Claude reader) ---
+
+class _NoEdit(FakeGitHub):
+    def edit_body(self, number, body):
+        if getattr(self, "edit_down", False):
+            self.log.append(("edit", number))
+            raise OSError("down")
+        super().edit_body(number, body)
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+@pytest.mark.parametrize("prompt", ["pending only", "pending and sent"])
+def test_a_failed_batch_write_holds_the_prompt_so_the_fresh_red_is_never_lost(target, prompt):
+    """Round 1, finding 1 (both readers): F2's body edit failed on G2's pass,
+    yet G2's request was posted; on the next pass F2 was older than the new
+    boundary, the incident's overlap covered it, and it was never told."""
+    checks = [_check("pending", G1)] + ([_check("sent", G1)] if prompt == "pending and sent" else [])
+    gh = _NoEdit([G2, F2, G1, F1], issue=_incident(target, F1, comments=checks))
+    gh.edit_down = gh.batch_comment_fails = True                      # nothing can be written
+    assert _go(gh, "workflow_run", target=target, trigger=G2) == 1
+    assert _checks(gh) == [] and FakeSMTP.sent == [], "no request while F2 is unwritten"
+    gh.edit_down = gh.batch_comment_fails = False
+    gh.log.clear()
+    assert _go(gh, "workflow_run", target=target, trigger=G2) == 0
+    assert f"- {F2['html_url']} (attempt 1, failure, " in gh.open_issue(target.title)["body"]
+    assert _sent_kinds() == ["email_red_again", "email_check_and_close"]
+    assert _red_sent(gh) == [f"{rma.RED_SENT_HEAD}103@1."]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_failed_fresh_red_email_holds_the_prompt_and_is_retried_as_red_again(target):
+    """Round 1, finding 2: the retry of a fresh red's email was "more red runs",
+    and the request for G2 went out before it."""
+    FakeSMTP.fail = True
+    gh = FakeGitHub([G2, F2, G1, F1], issue=_incident(target, F1, comments=[_check("pending", G1), _check("sent", G1)]))
+    assert _go(gh, "workflow_run", target=target, trigger=G2) == 1
+    assert _checks(gh) == [] and _red_sent(gh) == []
+    FakeSMTP.fail = False
+    FakeSMTP.sent.clear()
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert _sent_kinds() == ["email_red_again", "email_check_and_close"]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+@pytest.mark.parametrize("runs", [[], [dict(G2, conclusion="cancelled")]], ids=["empty", "cancelled only"])
+def test_an_undecided_pass_after_a_delivered_request_reminds_still_open(target, runs):
+    """Round 1, finding 3: with a delivered CHECK_SENT, a pass that read no
+    decisive run asked for a close."""
+    gh = FakeGitHub(runs, issue=_incident(target, F2, comments=[_check("pending", G2), _check("sent", G2)]))
+    assert _go(gh, "schedule", target=target) == 0
+    assert _sent_kinds() == ["email_still_open"] and "no decisive run was read" in FakeSMTP.sent[0].get_content()
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_red_reported_after_the_last_request_is_not_awaiting_close(target):
+    """Round 1, finding 3: G1's request was delivered, F2 was reported after
+    it, and G2's request could not be recorded: not "awaiting close"."""
+    class NoPending(FakeGitHub):
+        def comment(self, number, body):
+            if body.startswith("red-main: check-and-close pending"):
+                raise OSError("down")
+            super().comment(number, body)
+    gh = NoPending([G2, F2, G1, F1], issue=_incident(target, F1, F2, comments=[_check("pending", G1), _check("sent", G1)]))
+    assert _go(gh, "schedule", target=target) == 1
+    assert _sent_kinds() == ["email_still_open"]
+    assert "its check-and-close request is not yet recorded" in FakeSMTP.sent[0].get_content()
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_failure_whose_event_lost_the_url_is_reported_by_its_canonical_url(target, tmp_path):
+    """Round 1, finding 4 (Codex): the lost-URL case with a FAILURE at attempt
+    2. C1 still reads before the reconciliation; the incident then gets the
+    URL back (the listed row's, or one built from this repository and the id)."""
+    listed = _gr("failure", "2026-11-09T17:00:00Z", 103, 2)
+    trigger = _kicker_event(tmp_path, dict(listed, html_url=None), target)
+    gh = FakeGitHub([listed])
+    assert _go(gh, "workflow_run", env={**ENV, **REPO_ENV}, target=target, trigger=trigger) == 0
+    assert [e[1] for e in _rerun_issues(gh, target)] == [rma.rerun_title(target, listed["html_url"], 2)]
+    body = gh.open_issue(target.title)["body"]
+    assert f"- Latest failing run: {listed['html_url']} (attempt 2, failure, " in body and "None" not in body
+    assert listed["html_url"] in FakeSMTP.sent[-1].get_content()
+    # no listed row at all: the link is built from the repository and the id
+    gh = FakeGitHub([G1])
+    trigger = _kicker_event(tmp_path, dict(_gr("failure", "2026-11-09T17:00:00Z", 103), html_url=None), target)
+    assert _go(gh, "workflow_run", env={**ENV, **REPO_ENV}, target=target, trigger=trigger) == 0
+    assert "https://github.com/o/r/actions/runs/103 (attempt 1, failure, " in gh.open_issue(target.title)["body"]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_attempt_zero_is_unreadable_everywhere(target, tmp_path):
+    """Round 1, finding 5: reconcile_attempt read 0 as numeric while
+    ambiguous_failure did not, so a listed attempt-0 success dropped a
+    failure event with no ambiguous report. One rule: the event wins."""
+    listed = _gr("success", "2026-11-09T18:00:00Z", 104, 0)
+    trigger = _kicker_event(tmp_path, _no_attempt(_gr("failure", "2026-11-09T19:00:00Z", 104)), target)
+    gh = FakeGitHub([listed])
+    assert _go(gh, "workflow_run", target=target, trigger=trigger) == 0
+    assert _target_log(gh, target) == [("create", target.title, "owner")] and _sent_kinds() == ["email_red"]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_start_without_a_zone_is_unreadable_and_never_breaks_the_pass(target):
+    """Round 1, finding 5 (Codex): a zone-less attempt start passed the
+    ordering's parser, then raised when sorted against zoned times, before
+    the retry or the reminder could run."""
+    naive = dict(G2, run_started_at="2026-11-09T18:00:00")
+    gh = FakeGitHub([naive, F2], issue=_incident(target, F2))
+    assert _go(gh, "schedule", target=target) == 0
+    assert len([k for k in _sent_kinds() if k in REMINDERS]) == 1 and _checks(gh) == []
+    assert rma.trusted_start(naive) is None and not rma.kicker_run_counts(naive)
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_re_run_failure_after_the_prompt_is_told_at_its_new_attempt(target):
+    """Round 1, finding 6 (Codex): the fresh-red check was URL-only-safe only
+    by accident. The incident names run 103 at attempt 1; after the request,
+    attempt 2 fails: appended, email_red_again, RED_SENT for 103@2."""
+    x1 = _gr("failure", "2026-11-09T15:30:00Z", 103, 1)
+    x2 = dict(_gr("failure", "2026-11-09T17:00:00Z", 103, 2), created_at="2026-11-09T15:30:00Z")
+    gh = FakeGitHub([x2, G1], issue=_incident(target, x1, comments=[_check("pending", G1), _check("sent", G1)]))
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert _edits(gh) == [("edit", 5)]
+    assert f"- {x2['html_url']} (attempt 2, failure, " in gh.open_issue(target.title)["body"]
+    assert "email_red_again" in _sent_kinds() and _red_sent(gh) == [f"{rma.RED_SENT_HEAD}103@2."]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_one_unreadable_failed_run_line_holds_every_request(target):
+    """Round 1, finding 7 (the Claude reader): strict reading (1) is pinned.
+    A readable F2 line beside an unreadable one (a legacy line) compares with
+    no green: no request, and the reminder says why."""
+    body = f"- {F1['html_url']} (failure, {F1['created_at']})\n{_naming(target, F2)}"
+    gh = FakeGitHub([G2, F2], issue=_incident(target, body=body))
+    assert _go(gh, "schedule", target=target) == 0
+    assert _checks(gh) == [] and _sent_kinds() == ["email_still_open"]
+    assert "start cannot be read" in FakeSMTP.sent[0].get_content()
+    assert rma.latest_reported_red(body) is None
+
+
+def test_an_incident_naming_no_failed_run_says_so():
+    gh = FakeGitHub([G2], issue=_incident(rma.TOKEN_ROUTE, body="opened by hand"))
+    assert _go(gh, "schedule", target=rma.TOKEN_ROUTE) == 0
+    assert "names no failed run red-main can read" in FakeSMTP.sent[0].get_content()
+
+
+def _closed_after_prompt(target, **kw) -> dict:
+    """G1's request delivered, then a person closed the incident at 17:30:
+    after F2 failed (17:00), before G2 (18:00)."""
+    return dict(_incident(target, F1, comments=[_check("pending", G1), _check("sent", G1)]),
+                closed_at="2026-11-09T17:30:00Z", updated_at="2026-11-09T17:30:00Z", **kw)
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_person_s_close_never_absorbs_a_red_after_the_request(target):
+    """Round 1, finding 8 (the Claude reader): F2's alert job was lost and a
+    person closed the incident before G2. Its open time covered F2, so F2 was
+    never told. A closed incident's overlap covers no red started after its
+    latest check record."""
+    gh = FakeGitHub([G2, F2, G1, F1], filed=[_closed_after_prompt(target)])
+    assert _go(gh, "workflow_run", target=target, trigger=G2) == 0
+    new = gh.open_issue(target.title)
+    assert new["number"] == 7 and f"- {F2['html_url']} (attempt 1, failure, " in new["body"]
+    assert _sent_kinds() == ["email_red", "email_check_and_close"]
+    # without a request on it, the closed incident's overlap still covers, as before
+    plain = dict(_incident(target, F1), closed_at="2026-11-09T17:30:00Z", updated_at="2026-11-09T17:30:00Z")
+    FakeSMTP.sent.clear()
+    gh = FakeGitHub([G2, F2, G1, F1], filed=[plain])
+    assert _go(gh, "workflow_run", target=target, trigger=G2) == 0
+    assert gh.open_issue(target.title) is None and FakeSMTP.sent == []
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_closed_incident_whose_comments_cannot_be_read_covers_no_red_by_overlap(target, capsys):
+    class Unreadable(FakeGitHub):
+        def issue_comments(self, number):
+            raise OSError("down")
+    plain = dict(_incident(target, F1), closed_at="2026-11-09T17:30:00Z", updated_at="2026-11-09T17:30:00Z")
+    gh = Unreadable([G2, F2, G1, F1], filed=[plain])
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert f"- {F2['html_url']} (attempt 1, failure, " in gh.open_issue(target.title)["body"]
+    assert "covers no red by overlap" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_closed_issue_a_person_filed_is_never_read_for_check_records(target):
+    """Only red-main's own issues carry check records: a person's closed issue
+    of the same title covers by its open time, as before, and its comments
+    (a look-alike record among them) are not read."""
+    class Recording(FakeGitHub):
+        def issue_comments(self, number):
+            self.read_numbers = getattr(self, "read_numbers", []) + [number]
+            return super().issue_comments(number)
+    by_hand = dict(_closed_after_prompt(target), user={"login": "owner"})
+    gh = Recording([G2, F2, G1, F1], filed=[by_hand])
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert gh.open_issue(target.title) is None and getattr(gh, "read_numbers", []) == []
+
+
+# --- round 2 (Codex; the Claude reader's low finding) ---
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_failed_red_write_never_lets_the_reminder_ask_for_a_close(target):
+    """Round 2, finding 1: the request was held, but the scheduled reminder read
+    the old body (F1, G1's request) and asked the operator to verify G1 and close."""
+    gh = _NoEdit([G2, F2, G1, F1], issue=_incident(target, F1, comments=[_check("pending", G1), _check("sent", G1)]))
+    gh.edit_down = gh.batch_comment_fails = True                      # nothing can be written
+    assert _go(gh, "schedule", target=target, trigger=G2) == 1
+    assert _sent_kinds() == ["email_still_open"] and _checks(gh) == []
+    assert "a red run is not yet written to this issue" in FakeSMTP.sent[0].get_content()
+
+
+F2B = _gr("failure", "2026-11-09T17:30:00Z", 111)            # F2's streak goes on, then G2 ends it
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_closed_incident_hides_no_red_of_a_partly_reported_streak(target):
+    """Round 2, finding 2: after G1's request F2 was reported, F2B failed in the
+    same streak, G2 ended it, and a person closed the incident before red-main
+    saw F2B. F2's mention covered the whole streak. Runs after the boundary are
+    judged one by one."""
+    closed = dict(_incident(target, F1, F2, comments=[_check("pending", G1), _check("sent", G1)]),
+                  closed_at="2026-11-09T18:30:00Z", updated_at="2026-11-09T18:30:00Z")
+    gh = FakeGitHub([G2, F2B, F2, G1, F1], filed=[closed])
+    assert _go(gh, "workflow_run", target=target, trigger=G2) == 0
+    body = gh.open_issue(target.title)["body"]
+    assert f"- {F2B['html_url']} (attempt 1, failure, " in body and F2["html_url"] not in body
+    assert _sent_kinds()[0] == "email_red"
+    # the incident still open: F2B appended once, F2 not written again
+    FakeSMTP.sent.clear()
+    gh = FakeGitHub([G2, F2B, F2, G1, F1], issue=_incident(target, F1, F2, comments=[_check("pending", G1), _check("sent", G1)]))
+    assert _go(gh, "workflow_run", target=target, trigger=G2) == 0
+    body = gh.open_issue(target.title)["body"]
+    assert body.count(F2["html_url"]) == 1 and body.count(F2B["html_url"]) == 1
+    assert _sent_kinds()[0] == "email_red_again"
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+@pytest.mark.parametrize("linked", [True, False], ids=["link built", "no link at all"])
+def test_an_unplaceable_failure_without_a_url_still_holds_every_request(target, tmp_path, linked):
+    """Round 2, finding 3: the ambiguous row was not repaired, so it was written
+    as "None (...)", the parser skipped it, and an earlier readable red let a
+    request go out on the listed success."""
+    listed = dict(_gr("success", "2026-11-09T18:00:00Z", 104, 1), html_url=None)
+    trigger = _kicker_event(tmp_path, dict(_no_attempt(_gr("failure", "2026-11-09T19:00:00Z", 104)), html_url=None),
+                            target)
+    gh = FakeGitHub([listed, G1, F1], issue=_incident(target, F1))
+    env = {**ENV, **REPO_ENV} if linked else ENV
+    assert _go(gh, "workflow_run", env=env, target=target, trigger=trigger) == 0
+    body = gh.open_issue(target.title)["body"]
+    where = "https://github.com/o/r/actions/runs/104" if linked else "a run with no link"
+    assert f"- {where} (attempt unknown, failure, event) — {rma.UNPLACED}" in body and "None" not in body
+    assert _checks(gh) == [] and _sent_kinds() == ["email_red_again"]
+    assert rma.latest_reported_red(body) is None
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_an_unreadable_closed_incident_covers_no_red_whose_start_cannot_be_read(target, capsys):
+    """Round 2, finding 4: the earliest-time fallback rejected overlap only for a
+    red with a readable start; one without it was covered silently."""
+    class Unreadable(FakeGitHub):
+        def issue_comments(self, number):
+            raise OSError("down")
+    no_start = {k: v for k, v in F2.items() if k != "run_started_at"}
+    plain = dict(_incident(target, F1), closed_at="2026-11-09T17:30:00Z", updated_at="2026-11-09T17:30:00Z")
+    gh = Unreadable([G2, no_start, G1, F1], filed=[plain])
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert f"- {F2['html_url']} (attempt 1, failure, start unknown)" in gh.open_issue(target.title)["body"]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_url_less_completion_at_attempt_2_is_told_to_c1_by_its_listed_link(target, tmp_path):
+    """Round 2, finding 5: a URL-less completion at attempt 2 won over listed
+    attempt 1 and was never seen by C1 (it reads runs by their link)."""
+    listed = _gr("success", "2026-11-09T16:00:00Z", 103, 1)
+    trigger = _kicker_event(tmp_path, dict(_gr("failure", "2026-11-09T19:00:00Z", 103, 2), html_url=None), target)
+    gh = FakeGitHub([listed])
+    assert _go(gh, "workflow_run", target=target, trigger=trigger) == 0
+    assert [e[1] for e in _rerun_issues(gh, target)] == [rma.rerun_title(target, listed["html_url"], 2)]
+    assert f"- Latest failing run: {listed['html_url']} (attempt 2, failure, " in gh.open_issue(target.title)["body"]
+
+
+def test_two_runs_without_urls_are_never_the_same_run():
+    a = dict(_gr("success", "2026-11-09T16:00:00Z", 76, 1), html_url=None)
+    b = dict(_gr("failure", "2026-11-09T19:00:00Z", 77, 2), html_url=None)
+    assert rma.reconcile_attempt([a], b) == ([a], b)
+    assert rma.ambiguous_failure([a], _no_attempt(b)) is None
+    assert not rma.same_run({"html_url": None}, {"html_url": None}) and not rma.same_run({"id": None}, {"id": None})
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_an_event_only_fresh_red_retries_as_red_again_once_the_event_is_gone(target):
+    """Round 2, finding 6: the classification is written next to the pending key
+    (a red-again line), so a retry with neither the event nor a listed row
+    still says the target went red again."""
+    FakeSMTP.fail = True
+    gh = FakeGitHub([G1, F1], issue=_incident(target, F1, comments=[_check("pending", G1), _check("sent", G1)]))
+    assert _go(gh, "workflow_run", target=target, trigger=F2) == 1
+    assert "<!-- red-main red-again: 103@1 -->" in gh.open_issue(target.title)["body"]
+    FakeSMTP.fail = False
+    FakeSMTP.sent.clear()
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert _sent_kinds() == ["email_red_again"] and _red_sent(gh) == [f"{rma.RED_SENT_HEAD}103@1."]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_red_email_accepted_but_not_recorded_holds_the_request(target):
+    """The Claude reader, round 2 (low): a RED_SENT that cannot be posted after
+    an accepted send must hold the request like a failed send."""
+    class NoRecord(FakeGitHub):
+        def comment(self, number, body):
+            if body.startswith(rma.RED_SENT_HEAD):
+                raise OSError("down")
+            super().comment(number, body)
+    gh = NoRecord([G2, F2, G1, F1], issue=_incident(target, F1, comments=[_check("pending", G1), _check("sent", G1)]))
+    assert _go(gh, "workflow_run", target=target, trigger=G2) == 1
+    assert _sent_kinds() == ["email_red_again"] and _checks(gh) == []
+
+
+@pytest.mark.parametrize("line", ["(attempt 1, failure, garbled)", "(attempt 1, failure, 2026-11-09T17:00:00)",
+                                  "(attempt 1, failure, start unknown) (commit `0000000`)"])
+def test_a_failed_run_line_whose_start_does_not_read_with_a_zone_holds_the_request(line):
+    body = f"{_naming(rma.KICKER, F1)}\n- https://github.com/o/r/actions/runs/103 {line}"
+    assert rma.latest_reported_red(body) is None
+    assert rma.latest_reported_red(_naming(rma.KICKER, F1, F2)) == (rma._at(F2["run_started_at"]), F2["html_url"])
+
+
+# --- round 3 (Codex; the Claude reader's low finding) ---
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_failed_body_edit_records_the_batch_in_a_comment_so_an_event_only_red_is_kept(target, tmp_path):
+    """Round 3, finding 1: the listing shows run 104 green; only the completion
+    event says it failed (attempt unreadable). The body edit failed and the
+    next pass, with the listed green alone, could ask for a close on that very
+    run. The batch now goes into red-main's own comment, read with the body."""
+    listed = _gr("success", "2026-11-09T18:00:00Z", 104, 1)
+    trigger = _kicker_event(tmp_path, _no_attempt(_gr("failure", "2026-11-09T19:00:00Z", 104)), target)
+    gh = _NoEdit([listed, G1, F1], issue=_incident(target, F1))
+    gh.edit_down = True
+    assert _go(gh, "workflow_run", target=target, trigger=trigger) == 1
+    record = next(e[2] for e in gh.log if e[0] == "comment" and e[2].startswith(rma.BATCH_HEAD))
+    assert f"{listed['html_url']} (attempt unknown, failure, event) — {rma.UNPLACED}" in record
+    assert "<!-- red-main red-pending: 104@unknown -->" in record
+    assert _sent_kinds() == ["email_red_again"] and _red_sent(gh) == [f"{rma.RED_SENT_HEAD}104@unknown."]
+    assert _checks(gh) == [], "held in the pass whose edit failed"
+    # the next pass: the event is gone, the listing shows the green; nothing asks for a close
+    FakeSMTP.sent.clear()
+    gh.log.clear()
+    assert _go(gh, "schedule", target=target) == 0                    # nothing is left to write
+    assert _edits(gh) == [] and _checks(gh) == [], "the comment holds the request"
+    assert _sent_kinds() == ["email_still_open"] and "start cannot be read" in FakeSMTP.sent[0].get_content()
+
+
+def test_a_look_alike_batch_record_is_not_read():
+    record = f"{rma.BATCH_HEAD}\n- x\n<!-- red-main red-pending: 1@1 -->"
+    assert rma.batch_records([_bot(record)]) == record
+    assert rma.batch_records([_bot(record, login="owner"), _bot(record, edited=True), _bot("x " + record)]) == ""
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_red_whose_start_cannot_be_read_but_created_after_the_request_is_fresh(target):
+    """Round 3, finding 2: F2 was created after G1's start (so every attempt of
+    it started later), but its run_started_at is missing; it was not fresh,
+    the overlap covered it, and the reminder asked for a close on G1."""
+    no_start = {k: v for k, v in F2.items() if k != "run_started_at"}
+    gh = FakeGitHub([G2, no_start, G1, F1], issue=_incident(target, F1, comments=[_check("pending", G1), _check("sent", G1)]))
+    assert _go(gh, "schedule", target=target, trigger=G2) == 0
+    assert f"- {F2['html_url']} (attempt 1, failure, start unknown)" in gh.open_issue(target.title)["body"]
+    assert _sent_kinds() == ["email_red_again", "email_still_open"] and _checks(gh) == [], \
+        "recorded, and the close stays held while its start cannot be read"
+    assert rma.started_after(no_start, rma._at(G1["run_started_at"]))
+    assert not rma.started_after({k: v for k, v in no_start.items() if k != "created_at"}, rma._at(G1["run_started_at"]))
+    assert not rma.started_after(dict(no_start, created_at="2026-11-09T17:00:00"), rma._at(G1["run_started_at"]))
+
+
+def test_with_trigger_never_takes_two_linkless_runs_for_one():
+    """Round 3, finding 3: same_run kept them apart in the reconciliation, but
+    with_trigger then dropped the linkless failure event."""
+    listed = dict(_gr("success", "2026-11-09T16:00:00Z", 76, 1), html_url=None)
+    event = dict(_gr("failure", "2026-11-09T19:00:00Z", 77, 1), html_url=None)
+    assert rma.reconcile_attempt([listed], event) == ([listed], event)
+    assert rma.with_trigger([listed], event) == [event, listed]
+    assert rma.with_trigger([listed], dict(event, id=76)) == [listed]
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_check_and_close_request_with_no_email_setup_fails_and_records_no_delivery(target, capsys):
+    """The Claude reader, round 3 (low): the request is a required email."""
+    env = {k: v for k, v in ENV.items() if not k.startswith("ALERT_")}
+    gh = FakeGitHub([G2, F2], issue=_incident(target, F2))
+    assert _go(gh, "workflow_run", env=env, target=target) == 1
+    assert _checks(gh) == [("pending", G2["html_url"])] and "EMAIL-NOT-CONFIGURED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_c1_reads_the_listed_creation_before_an_event_without_one_overwrites_it(target, tmp_path):
+    """Codex, round 3: C1 stays before the reconciliation on purpose. An
+    equal-attempt event without created_at wins it and blanks the listed
+    creation; read after, C1 would look its issue up over 7 days only, miss
+    the one filed on 11-02 and tell the same re-run again."""
+    created = "2026-11-01T16:01:20Z"
+    row = dict(_gr("success", "2026-11-02T16:30:00Z", 77, 2), created_at=created)
+    trigger = _kicker_event(tmp_path, dict(row, created_at=None), target)
+    assert trigger["created_at"] is None
+    told = {"title": rma.rerun_title(target, row["html_url"], 2), "number": 9, "user": BOT, "closed_at": None,
+            "created_at": "2026-11-02T17:00:00Z", "updated_at": "2026-11-02T17:00:00Z",
+            "comments": [_bot(rma.RERUN_SENT)]}
+    gh = FakeGitHub([row], filed=[told])
+    assert _go(gh, "workflow_run", target=target, trigger=trigger) == 0
+    assert _rerun_issues(gh, target) == [] and FakeSMTP.sent == []
+
+
+# --- round 4 (Codex; the Claude reader's same case, low) ---
+
+@pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
+def test_a_closed_incident_s_batch_record_still_covers_its_red(target):
+    """Round 4: F2 (after G1's request) was recorded and emailed through the
+    fallback comment in a pass that saw G2 and held the request; the person
+    checked G2 and closed. The next pass read the closed incident only for its
+    check records, so F2 got a second incident, a second email and a second
+    request. Its batch records now count as its body does."""
+    gh = _NoEdit([G2, F2, G1, F1], issue=_incident(target, F1, comments=[_check("pending", G1), _check("sent", G1)]))
+    gh.edit_down = True
+    assert _go(gh, "workflow_run", target=target, trigger=G2) == 1
+    assert _sent_kinds() == ["email_red_again"] and _checks(gh) == []
+    gh.open_issue(target.title)["closed_at"] = "2026-11-09T18:30:00Z"      # the person checked G2 and closed
+    FakeSMTP.sent.clear()
+    gh.log.clear()
+    for event in ("workflow_run", "schedule"):
+        assert _go(gh, event, target=target) == 0
+        assert not any(e[0] == "create" and e[1] == target.title for e in gh.log) and FakeSMTP.sent == []
