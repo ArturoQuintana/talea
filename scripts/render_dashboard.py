@@ -166,8 +166,15 @@ def _price_gap_banner(cfg: dict) -> str:
     """A coverage disclosure: the days this market's prices.json holds fewer
     hours than expected for, and how many receipts for those days stay
     unsettled. Empty when there is none. Coverage only: no cause, no misses,
-    and no retry promise (loop.fetch_start re-requests only a day with NO
-    stored hour, so a partially covered day is flagged but never retried)."""
+    and no retry promise. A tick fetches from loop.fetch_start to tomorrow,
+    and fetch_start moves back from the newest stored day only to a day with
+    NO stored hour that is still inside GAP_LOOKBACK_DAYS. So a partially
+    covered day is re-fetched only while such an empty day lies before
+    it inside the window; otherwise it is not asked for again. A day older
+    than the window is never asked for again (register W-09, DE 2026-11-21).
+    Whether a gap fills therefore depends on other days and on the source, so
+    the count says the receipts stay unsettled and no more: no "until", no
+    promise that the hours will arrive."""
     data = cfg["data"]
     holes = _price_holes(data, cfg["tz"])
     if not holes:
@@ -179,7 +186,7 @@ def _price_gap_banner(cfg: dict) -> str:
     n = len(blocked)
     those = "those days" if len(holes) > 1 else "that day"
     unsettled = (f"; {n} receipt{'s' if n != 1 else ''} for {those} "
-                 f"stay{'s' if n == 1 else ''} unsettled until they are stored"
+                 f"stay{'s' if n == 1 else ''} unsettled"
                  if n else "")
     return ('<div class="banner disclosure stale"><b>Price-data gap.</b> '
             f'<code>Data/{data.name}/prices.json</code> holds fewer hours than '

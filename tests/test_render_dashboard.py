@@ -588,7 +588,7 @@ def test_price_data_hole_is_disclosed_not_shown_as_ordinary_pending(
     html = rd.build("de")
     assert ("<b>Price-data gap.</b> <code>Data/de/prices.json</code> holds fewer "
             "hours than expected for <code>2026-11-20</code>, <code>2026-11-21</code>; "
-            "3 receipts for those days stay unsettled until they are stored."
+            "3 receipts for those days stay unsettled."
             "</div>") in html
     assert html.count("Unsettled · price-data gap") == 3
     # coverage only: no causal claim, no attribution of the misses
@@ -686,9 +686,9 @@ def test_partially_covered_day_gets_coverage_wording_and_no_retry_promise(
     html = rd.build("de")
     assert ("<b>Price-data gap.</b> <code>Data/de/prices.json</code> holds fewer "
             "hours than expected for <code>2026-11-12</code>; 1 receipt for that "
-            "day stays unsettled until they are stored.</div>") in html
+            "day stays unsettled.</div>") in html
     for promise in ("re-request", "requests them", "asks again", "for 14 days",
-                    "two weeks", "retr"):
+                    "two weeks", "retr", "until", "stored"):
         assert promise not in html.split("Price-data gap")[1].split("</div>")[0], promise
 
 
@@ -704,7 +704,7 @@ def test_gap_banner_on_awaiting_and_shadow_only_pages_claims_no_tally(
           ledger, receipts)                              # 09-01 absent
     html = rd.build("gb")
     assert "holds fewer hours than expected for <code>2026-09-01</code>" in html
-    assert "1 receipt for that day stays unsettled until they are stored" in html
+    assert "1 receipt for that day stays unsettled." in html
     assert "Unsettled · price-data gap" in html
     assert "below" not in html.split("Price-data gap")[1].split("</div>")[0]
 

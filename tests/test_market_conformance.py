@@ -196,3 +196,30 @@ def test_the_detector_finds_a_late_receipt_and_names_only_its_line(tmp_path):
     assert other_day == [5, 10]
     assert unreadable == [7, 8, 9, 11, 13]
     assert wrong_basis == [10, 12]
+
+
+# ---- final price-data gaps: a disposed hole stays a hole ----
+
+def test_de_2026_11_21_stays_a_final_gap():
+    """Register W-09 (the operator, 2026-12-06): DE 2026-11-21 is a disclosed,
+    FINAL gap. SMARD served no hour for it while the tick asked, and the 14-day
+    refetch window (loop.GAP_LOOKBACK_DAYS) passed it on 2026-12-06, so the tick
+    no longer requests it. Its two receipts stay unsettled. Hours could still
+    be stored by a code change (such as a longer lookback), a rebuilt
+    prices.json or a hand edit. Settlement has no window: once the FULL Berlin
+    day is stored (24 hours for this date, loop.expected_hours), the next tick
+    settles both receipts on its own. A partial day settles nothing, but this
+    test fails on the FIRST stored hour, so the day can come back only by a new
+    ruling, made before the data, and never piece by piece unnoticed."""
+    import json
+    day = "2026-11-21"
+    prices = json.loads((DATA / "de" / "prices.json").read_text())
+    stored = [r["ts"] for r in prices if r["ts"].startswith(day)]
+    assert not stored, (f"Data/de/prices.json holds {len(stored)} hour(s) for {day}, "
+                        "a final gap under register W-09; storing it needs a new "
+                        "ruling by the operator before the data")
+    settled = [n for n, line in enumerate((DATA / "de" / "ledger.jsonl").read_text()
+                                          .splitlines(), start=1)
+               if line.strip() and json.loads(line)["target"] == day]
+    assert not settled, (f"Data/de/ledger.jsonl settles {day} at line(s) {settled}, "
+                         "a final gap under register W-09")
