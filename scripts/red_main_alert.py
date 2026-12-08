@@ -285,38 +285,53 @@ PROVENANCE = Target(
     "(exit 2): the activity record or the clone could not be read completely, or the "
     "acknowledgements file is malformed. A failed step before the check: the check did not "
     "run. The next successful run closes this issue.")
-_KICKER_MODULE = None
+_KICKER_MODULES: dict[str, object] = {}     # entry-point file name -> its loaded module, per target
 
 
 class KickerUnreadable(Exception):
-    """scripts/jp_kicker.py, which holds the window, could not be loaded."""
+    """A kicker's entry point (scripts/jp_kicker.py, scripts/ercot_kicker.py),
+    which holds its window, could not be loaded."""
 
 
-def kicker_run_counts(run: dict) -> bool:
-    """For the kicker: a red run always counts; a green run counts only if it
-    started inside JP's window, when the kicker really looked (the same
-    `run_started_at` and the same window the kicker decides on: the window is
-    read from scripts/jp_kicker.py itself). The morning's outside-window runs
-    are green and say nothing, so they never close a kicker issue; a green run
-    whose start cannot be read counts as nothing, never as green. The module is
-    loaded before anything is judged, so a broken one is reported whatever the
-    runs are (KickerUnreadable, which run() handles)."""
-    global _KICKER_MODULE
-    if _KICKER_MODULE is None:
+def load_kicker(script: str):
+    """The kicker entry point `script` beside this file, loaded once. Each
+    kicker target loads its own, so one broken entry point never stands in
+    for the other's (both import the shared core, scripts/kicker.py)."""
+    if script not in _KICKER_MODULES:
         import importlib.util
         try:
             spec = importlib.util.spec_from_file_location(
-                "jp_kicker", Path(__file__).resolve().parent / "jp_kicker.py")
+                script.removesuffix(".py"), Path(__file__).resolve().parent / script)
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             module.in_window            # noqa: B018 — the one name this needs
         except Exception as exc:  # noqa: BLE001 — any failure to load is reported by run()
             raise KickerUnreadable(type(exc).__name__) from None
-        _KICKER_MODULE = module
-    if run.get("conclusion") != "success":
-        return True
-    start = trusted_start(run)         # readable, with a zone, or the run counts as nothing
-    return start is not None and _KICKER_MODULE.in_window(start)
+        _KICKER_MODULES[script] = module
+    return _KICKER_MODULES[script]
+
+
+def _kicker_counts(script: str):
+    """For a kicker: a red run always counts; a green run counts only if it
+    started inside the market's window, when the kicker really looked (the
+    same `run_started_at` and the same window the kicker decides on: the
+    window is read from the kicker's entry point itself). Outside-window runs
+    are green and say nothing, so they never close a kicker issue; a green run
+    whose start cannot be read counts as nothing, never as green. The module is
+    loaded before anything is judged, so a broken one is reported whatever the
+    runs are (KickerUnreadable, which run() handles)."""
+    def counts(run: dict) -> bool:
+        module = load_kicker(script)
+        if run.get("conclusion") != "success":
+            return True
+        start = trusted_start(run)         # readable, with a zone, or the run counts as nothing
+        return start is not None and module.in_window(start)
+    counts.script = script
+    return counts
+
+
+kicker_run_counts = _kicker_counts("jp_kicker.py")
+ercot_kicker_run_counts = _kicker_counts("ercot_kicker.py")
 
 
 KICKER = Target(
@@ -334,6 +349,22 @@ KICKER = Target(
     "outside-window runs say nothing. Runs are placed "
     "in time by their latest attempt's start, so a re-run stands where it ran.",
     kicker_run_counts, True)
+ERCOT_KICKER = Target(
+    "ercot-kicker.yml", "ERCOT's kicker is red", "ERCOT kicker", "on main", "ERCOT's kicker",
+    "ercot kicker",
+    "Red means the kicker could not do its job; the run log's OUTCOME line is the authority. "
+    "It could not fetch main or read ERCOT's receipts there, could not read ercot.yml's runs, "
+    "GitHub refused to start ercot.yml, or the window closed before it could ask (aged out). "
+    "That day ERCOT's receipt depends on ercot.yml's own rungs, which GitHub has started hours "
+    "late, and on the stopgap's checks while it is in force. A correct skip (outside the "
+    "window, the receipt already on main, an ercot.yml run already going) is never red. A "
+    "step that ran past its own time bound is red too, with no OUTCOME line in its log when "
+    "the step was cut off. A failed step before the check: the check did not run. red-main "
+    "never closes this issue: a person checks a green run and closes it. The next successful "
+    "run that started inside ERCOT's window (00:00-09:30 Chicago time) sends a check-and-close "
+    "request; outside-window runs say nothing. Runs are placed in time by their latest "
+    "attempt's start, so a re-run stands where it ran.",
+    ercot_kicker_run_counts, True)
 TOKEN_ROUTE = Target(
     "token-route-freshness.yml", "Token-route data on main is stale",
     "token-route freshness", "on main", "The token-route freshness check", "token route",
@@ -361,7 +392,7 @@ SCHEDULES = Target(
 TARGETS = {"ci": CI, "mirror-verify": MIRROR_VERIFY, "liveness": LIVENESS, "freshness": FRESHNESS,
            "push-times": PUSH_TIMES, "schedules": SCHEDULES, "write-gap": WRITE_GAP,
            "stamp-margin": STAMP_MARGIN, "provenance": PROVENANCE, "kicker": KICKER,
-           "token-route": TOKEN_ROUTE}
+           "ercot-kicker": ERCOT_KICKER, "token-route": TOKEN_ROUTE}
 
 TITLE = CI.title
 DRILL_TITLE = "[DRILL] CI is red on main — delivery test"
@@ -534,11 +565,14 @@ def missed_streaks(runs: list[dict], issues: list[dict], since: datetime, *,
     return out
 
 
-def enough_history(runs: list[dict], since: datetime) -> bool:
+def enough_history(runs: list[dict], since: datetime, counts=None) -> bool:
     """True once the runs read (newest first) reach back before `since` and
     the oldest decisive one read is a success: every streak read is then
-    complete."""
-    decisive = [r for r in runs if r.get("conclusion") in DECISIVE]
+    complete. With `counts` (a kicker target's eligibility), only a success
+    that COUNTS ends a streak, so only such a success can stop the read: an
+    outside-window green says nothing, and stopping at it could cut a streak
+    short (Codex, ERCOT kicker design round 1)."""
+    decisive = [r for r in runs if r.get("conclusion") in DECISIVE and (counts is None or counts(r))]
     return bool(runs) and _at(runs[-1]["created_at"]) < since and bool(decisive) \
         and decisive[-1]["conclusion"] == "success"
 
@@ -652,8 +686,9 @@ def build_email(kind: str, facts: dict, *, sender: str, to: str,
             "check-and-close request on an older green): INFRA.md's rule C1 forbids Re-run on this "
             "workflow. Check that run and "
             f"the issue \"{t.title}\" by hand. For a fresh run, start a new one (`gh workflow run "
-            f"{t.workflow} --ref main` where the workflow takes a manual start; for JP, "
-            "`gh workflow run jp.yml --ref main`), never Re-run.\n\n"
+            f"{t.workflow} --ref main` where the workflow takes a manual start; for a writer, "
+            "`gh workflow run jp.yml --ref main` or `gh workflow run ercot.yml --ref main`), "
+            "never Re-run.\n\n"
             f"Tracked in: {facts.get('issue_url', '')}"),
         "email_history_ok": (
             f"red-main reads enough history again for {t.name}: history readable again.\n"
@@ -687,8 +722,16 @@ def build_email(kind: str, facts: dict, *, sender: str, to: str,
             f"{facts.get('red_url', '')}; a person must verify and close this issue:\n"
             f"  {facts.get('issue_url', '')}\n"
             + (f"  {_commit(t, facts.get('sha', ''))}\n" if t.commit_note else "")
-            + "\nred-main never closes it for this target. Whoever closes it names, in a comment, "
-            "the green run on main they checked (not a drill), with its run id and time."),
+            + "\nred-main never closes it for this target. Before closing, check on the workflow's "
+            "run list: no red run later than this green; no run whose attempt start cannot be "
+            "read; no red email still owed (the issue's red-pending line against red-main's "
+            "\"red email was sent\" comments); and no re-run (attempt 2 or later) of any run that "
+            "could affect this incident, judged by its LATEST attempt's start and conclusion. That "
+            "includes a re-run of an old green that failed after the issue opened, re-runs of "
+            "the opening red, and runs created before the issue: an old re-run can sit beyond "
+            "the pages red-main read when its event was lost. Whoever closes it names, in a "
+            "comment, the green run on main they checked (not a drill), with its run id, "
+            "attempt and time."),
         "email_still_awaiting_close": (
             f"The issue for {t.subject} is still open. It was green at {facts.get('run_url', '')} "
             f"(attempt {facts.get('attempt', '')}), started {facts.get('started', '')}, and the "
@@ -907,13 +950,16 @@ class GitHub:
             return json.loads(resp.read() or b"null")
 
     def workflow_runs(self, workflow: str, repo: str | None = None, *,
-                      enough=None, max_pages: int = MAX_PAGES) -> list[dict]:
+                      enough=None, max_pages: int = MAX_PAGES, stop: dict | None = None) -> list[dict]:
         """Completed runs of `workflow` on main, newest first, page by page
         until `enough(runs read so far)` is true, a page is short (the end of
         the history), or `max_pages` pages were read; one page without
         `enough`. `repo` names ANOTHER, public repository (the mirror): this
         workflow's token is scoped to its own repo, so if GitHub refuses it
-        there the read is repeated without a token — public run lists need none."""
+        there the read is repeated without a token — public run lists need none.
+        `stop`, when given, is told why the read stopped: "end" (a short page:
+        the history is exhausted), "enough" (the provisional test passed), or
+        "one page" (no test)."""
         runs, auth = [], True
         for page in range(1, max_pages + 1):
             path = (f"/actions/workflows/{workflow}/runs"
@@ -926,7 +972,13 @@ class GitHub:
                 auth = False
                 batch = self.call("GET", path, repo=repo, auth=False)["workflow_runs"]
             runs += batch
-            if len(batch) < PER_PAGE or enough is None or enough(runs):
+            if len(batch) < PER_PAGE:
+                if stop is not None:
+                    stop["by"] = "end"
+                return runs
+            if enough is None or enough(runs):
+                if stop is not None:
+                    stop["by"] = "one page" if enough is None else "enough"
                 return runs
         raise HistoryCut(f"the run history of {workflow}", runs)
 
@@ -1265,12 +1317,27 @@ def run(gh: GitHub, env: dict, *, event: str, drill: bool = False,
 
     since = now - timedelta(days=LOOKBACK_DAYS)
     cut = None
+    unreadable = None
+    eligible = None                    # the target's counts, once its module has loaded
+    if target.counts is not None:
+        try:
+            target.counts({"conclusion": "failure"})      # loads the module: a red always counts
+            eligible = target.counts
+        except KickerUnreadable as exc:
+            # The window cannot be read, so no green run can be judged: only red
+            # runs count (the issue opens or stays open, never closes), and this
+            # run of red-main fails, which its own heartbeat reports. The read
+            # stops on the plain rule then (no green can count, so none could
+            # ever stop it), and no close request can follow from it.
+            unreadable = str(exc)
+            print(f"[red-main] {target.label}: scripts/{getattr(target.counts, 'script', '?')} could not "
+                  f"be loaded ({unreadable}); green runs count as nothing, red runs still count")
+    stop: dict = {}
     try:
-        runs = gh.workflow_runs(target.workflow, watch_repo,
-                                enough=lambda rs: enough_history(rs, since))
+        runs = gh.workflow_runs(target.workflow, watch_repo, stop=stop,
+                                enough=lambda rs: enough_history(rs, since, eligible))
     except HistoryCut as exc:
         runs, cut = exc.runs, exc.what
-    unreadable = None
     rerun_ok = True
     ambiguous = None
     if target.by_attempt:
@@ -1283,21 +1350,25 @@ def run(gh: GitHub, env: dict, *, event: str, drill: bool = False,
         found = reruns(runs, trigger)          # before reconcile_attempt can drop either
         rerun_ok = report_reruns(gh, env, found, target=target, owner=owner, since=since,
                                  now=now, _smtp=_smtp)
-        ambiguous = ambiguous_failure(runs, trigger)
+        ambiguous = ambiguous_failure(runs, trigger) or unstarted_failure(runs, trigger)
         runs, trigger = reconcile_attempt(runs, trigger)
         runs, trigger = by_attempt(runs), (by_attempt([trigger])[0] if trigger else None)
     runs = with_trigger(runs, trigger)
+    if target.by_attempt and cut is None and stop.get("by") == "enough" \
+            and not enough_history(runs, since, eligible):
+        # THE PROOF AND THE CLOSE DECISION AGREE (Codex, ERCOT kicker design
+        # rounds 2-4). The read stopped on a provisional test of the rows as
+        # listed. Re-checked here on the list the decision reads (attempts
+        # reconciled, the triggering event added, placed by attempt start, the
+        # counts applied), the counted success that stopped the read may no
+        # longer be the oldest decisive run: a newer attempt's event replaced
+        # it, or a re-run moved it ahead of a red. Then the history is a cut,
+        # never complete. A read that ended on a short page is exhausted, and
+        # complete however young (a new kicker's first days).
+        cut = f"the run history of {target.workflow} (its stopping run moved once attempts were reconciled)"
     if target.counts is not None:
-        try:
-            runs = [r for r in runs if target.counts(r)]
-        except KickerUnreadable as exc:
-            # The window cannot be read, so no green run can be judged: only red
-            # runs count (the issue opens or stays open, never closes), and this
-            # run of red-main fails, which its own heartbeat reports.
-            unreadable = str(exc)
-            print(f"[red-main] {target.label}: scripts/jp_kicker.py could not be loaded "
-                  f"({unreadable}); green runs count as nothing, red runs still count")
-            runs = [r for r in runs if r.get("conclusion") != "success"]
+        runs = ([r for r in runs if eligible(r)] if eligible is not None else
+                [r for r in runs if r.get("conclusion") != "success"])
     state = main_state(runs)
     known = True                       # whether the target's open issue could be known
     try:
@@ -1520,7 +1591,44 @@ def reconcile_attempt(runs: list[dict], trigger: dict | None) -> tuple[list[dict
     newest_listed = max((attempt(r) for r in same if attempt(r) is not None), default=None)
     if newest_listed is not None and (attempt(trigger) is None or newest_listed > attempt(trigger)):
         return runs, None
-    return [r for r in runs if not any(r is x for x in same)] + [dict(same[0], **trigger)], None
+    won = dict(same[0], **trigger)
+    # A winning event never inherits an OLDER attempt's start. When its own is
+    # unreadable (absent, null, empty, malformed), a listed row at this SAME
+    # attempt with a readable start gives the run that start, its own, so an
+    # unreadable event value never erases it; with no such row the run has no
+    # readable start (a green counts as nothing for a kicker; a red is
+    # unstarted_failure).
+    if trusted_start(trigger) is None:
+        own = next((r for r in same if attempt(r) is not None and attempt(r) == attempt(trigger)
+                    and trusted_start(r) is not None), None)
+        won["run_started_at"] = own["run_started_at"] if own is not None else trigger.get("run_started_at")
+    return [r for r in runs if not any(r is x for x in same)] + [won], None
+
+
+def unstarted_failure(runs: list[dict], trigger: dict | None) -> dict | None:
+    """A failure event with no readable start of its own that cannot be placed
+    in time (Codex, ERCOT kicker design round 3; review round 1). It never
+    borrows an OLDER attempt's start, and its creation time is not where it
+    ran: an old run re-run today would sort by its first creation, perhaps
+    outside the lookback, and its red be lost. So it is reported as a failure
+    red-main cannot place (UNPLACED), whether or not its run is listed. Not
+    when a listed row of the same run is at a NEWER attempt (the event does
+    not win), when the listed row is at the SAME attempt with a readable start
+    (that start is this attempt's own), or when its attempt is unknown and a
+    numeric row is listed (ambiguous_failure's case)."""
+    if not trigger or trigger.get("conclusion") not in RED or trusted_start(trigger) is not None:
+        return None
+    same = [r for r in runs if same_run(r, trigger)]
+    a = attempt_no(trigger)
+    numeric = [r for r in same if attempt_no(r) is not None]
+    newest_listed = max((attempt_no(r) for r in numeric), default=None)
+    if newest_listed is not None and (a is None or newest_listed > a):
+        return None
+    if a is not None and any(attempt_no(r) == a and trusted_start(r) is not None for r in same):
+        return None
+    listed = same[0] if same else {}
+    return dict(trigger, html_url=trigger.get("html_url") or listed.get("html_url"),
+                id=trigger.get("id", listed.get("id")))
 
 
 def same_run(a: dict, b: dict) -> bool:
@@ -1564,7 +1672,9 @@ def by_attempt(runs: list[dict]) -> list[dict]:
 
 RED_PENDING = re.compile(r"<!-- red-main red-pending: ([^<>]*?) -->")
 RED_AGAIN = re.compile(r"<!-- red-main red-again: ([^<>]*?) -->")
+UNPLACED_START_LINE = re.compile(r"<!-- red-main unplaced-start: ([^<>]*?) -->")
 UNPLACED = "red-main cannot place this failure: its attempt is unreadable"
+UNPLACED_START = "red-main cannot place this failure: its attempt's start is unreadable"
 RED_SENT_HEAD = "red-main: the red email was sent for "
 _CHECK = re.compile(r"red-main: check-and-close (pending|sent) for green (\S+) "
                     r"\(attempt ([1-9][0-9]*|unknown)\) started (\S+)\.")
@@ -1620,6 +1730,10 @@ def red_line(target: Target, run: dict, *, ambiguous: bool = False) -> str:
     """A failed-run line of the body: the run, tagged by its attempt, its
     conclusion and its start (the reported red that M.6 compares with)."""
     if ambiguous:
+        a = attempt_no(run)
+        if a is not None:                # the attempt is known; its START is what cannot be read
+            return (f"{run.get('html_url') or 'a run with no link'} (attempt {a}, {run.get('conclusion')}, "
+                    f"start unknown) — {UNPLACED_START}")
         return (f"{run.get('html_url') or 'a run with no link'} (attempt unknown, {run.get('conclusion')}, "
                 f"event) — {UNPLACED}")
     a, start = attempt_no(run), trusted_start(run)
@@ -1681,8 +1795,8 @@ def latest_reported_red(body: str) -> tuple[datetime, str] | None:
     """(start, URL) of the latest run named in the body's failed-run lines;
     None when there is none or any one's start cannot be read (a legacy body,
     an ambiguous failure): then no green can be compared with it."""
-    if UNPLACED in (body or ""):         # an unplaceable failure, with a link or without
-        return None
+    if UNPLACED in (body or "") or UNPLACED_START in (body or ""):
+        return None                      # an unplaceable failure or start, with a link or without
     best = None
     for m in _RED_LINE.finditer(body or ""):
         tag = _RED_TAG.match(m.group(2))
@@ -1783,15 +1897,19 @@ def _manual(gh: GitHub, env: dict, runs: list[dict], state: dict | None, issue: 
         batch.update((run_key(r), (r, False)) for r in reversed(streak) if not told(r))
     batch.update((run_key(r), (r, False)) for r in fresh if not told(r))
     if ambiguous and not told(ambiguous):
-        batch[run_key(ambiguous, unknown=True)] = (ambiguous, True)
+        # an unreadable ATTEMPT is keyed <id>@unknown; a readable attempt whose
+        # START cannot be read keeps its numeric key (one key, one email line)
+        batch[run_key(ambiguous, unknown=attempt_no(ambiguous) is None)] = (ambiguous, True)
     red = bool(state and state["red"])
     opening = "open" in decide(red=red, issue_open=was_open, event=event, manual=True)
     keys = ([run_key(state["latest"])] if opening else []) + list(batch)
     lines = "\n".join(f"- {red_line(target, r, ambiguous=amb)}" for r, amb in batch.values())
     fresh_keys = {run_key(r) for r in fresh}
     again_keys = [k for k, (_, amb) in batch.items() if amb or k in fresh_keys]
+    unplaced_keys = [k for k, (r, amb) in batch.items() if amb and attempt_no(r) is not None]
     pending = f"<!-- red-main red-pending: {' '.join(dict.fromkeys(keys))} -->" + (
-        f"\n<!-- red-main red-again: {' '.join(again_keys)} -->" if again_keys else "")
+        f"\n<!-- red-main red-again: {' '.join(again_keys)} -->" if again_keys else "") + (
+        f"\n<!-- red-main unplaced-start: {' '.join(unplaced_keys)} -->" if unplaced_keys else "")
     print(f"[red-main] {target.label} is {'RED' if red else 'green' if state else 'undecided'}; "
           f"incident {'open' if was_open else 'none'}; event {event}; {len(batch)} run(s) to report"
           + ("; opening" if opening else ""))
@@ -1839,9 +1957,16 @@ def _manual(gh: GitHub, env: dict, runs: list[dict], state: dict | None, issue: 
                                              if k in known_runs else k))
         newest = max((known_runs[k] for k in owed if k in known_runs),
                      key=lambda r: r.get("created_at") or "", default={})
+        # a failure whose attempt is known but whose START cannot be read says so
+        # in the email too, on the first send and every retry (read from the
+        # body's unplaced-start line, so it holds after the run leaves the listing)
+        unplaced = {k for m in UNPLACED_START_LINE.finditer(issue.get("body") or "") for k in m.group(1).split()}
+        tag = lambda k: (f", failure, start unknown: {UNPLACED_START}" if k in unplaced else "")   # noqa: E731
         facts = {"sha": newest.get("head_sha", ""), "issue_url": issue["html_url"],
-                 "runs": "\n".join(f"  {known_runs[k]['html_url']} (attempt {k.rsplit('@', 1)[1]})"
-                                   if k in known_runs else f"  run {k}" for k in listed)}
+                 "runs": "\n".join(f"  {known_runs[k]['html_url']} (attempt {k.rsplit('@', 1)[1]}{tag(k)})"
+                                   if k in known_runs else
+                                   f"  run {k.rsplit('@', 1)[0]} (attempt {k.rsplit('@', 1)[1]}{tag(k)})"
+                                   for k in listed)}
         if opening and kind == "email_red":
             facts.update(first_red_at=state["first_red"]["created_at"], first_red_sha=state["first_red"]["head_sha"])
         if notify(kind, facts, env, required=True, target=target, _smtp=_smtp):
@@ -1861,12 +1986,19 @@ def _manual(gh: GitHub, env: dict, runs: list[dict], state: dict | None, issue: 
     if not reds_told and green is not None:
         print(f"[red-main] {target.label}: no check-and-close request in this pass: a red is not "
               "yet written or delivered")
+    elif cut and green is not None:
+        # A KNOWN HISTORY CUT: a red may be unseen beyond what was read, and
+        # still owed. No request goes out while it lasts (nor, below, the
+        # "awaiting close" reminder), even after an earlier request; red
+        # delivery and the fault alert go on (Codex, ERCOT kicker design).
+        print(f"[red-main] {target.label}: no check-and-close request in this pass: the run "
+              "history could not be read in full")
     elif green is not None and reported and (start := trusted_start(green)) and start > reported[0] \
             and not any(r.kind == "sent" and r.start > reported[0] for r in records):
         ok = _prompt(gh, env, issue, green, reported[1], records, target=target, _smtp=_smtp) and ok
     if was_open and event == "schedule":
         ok = _remind(gh, env, issue, state, records, now=now, target=target, reds_told=reds_told,
-                     _smtp=_smtp) and ok
+                     cut=cut, _smtp=_smtp) and ok
     return ok
 
 
@@ -1899,10 +2031,12 @@ def _prompt(gh: GitHub, env: dict, issue: dict, green: dict, red_url: str, recor
 
 
 def _remind(gh: GitHub, env: dict, issue: dict, state: dict | None, records: list[Check], *,
-            now: datetime, target: Target, reds_told: bool = True, _smtp=smtplib.SMTP) -> bool:
+            now: datetime, target: Target, reds_told: bool = True, cut: str | None = None,
+            _smtp=smtplib.SMTP) -> bool:
     """Exactly one daily comment and email while the incident is open: still
-    red; awaiting a person's close in a delivered, current prompted episode;
-    or still open, with the reason."""
+    red; awaiting a person's close in a delivered, current prompted episode
+    (never while the run history is cut: a red may still be owed); or still
+    open, with the reason."""
     facts = {"issue_url": issue["html_url"], "days": days_red(issue.get("created_at") or now.isoformat(), now)}
     if state and state["red"]:
         latest, first = state["latest"], state["first_red"]
@@ -1917,8 +2051,8 @@ def _remind(gh: GitHub, env: dict, issue: dict, state: dict | None, records: lis
     last = max(sent, key=lambda r: r.start, default=None)
     later_pending = [r for r in _unresolved(records) if last is None or r.start > last.start]
     green = state["latest"] if state else None            # a decisive green (red returned above)
-    if reds_told and green is not None and last is not None and not later_pending and reported \
-            and reported[0] < last.start:
+    if reds_told and not cut and green is not None and last is not None and not later_pending \
+            and reported and reported[0] < last.start:
         facts.update(run_url=last.url, attempt=last.attempt, started=last.start.isoformat())
         gh.comment(issue["number"], f"Still open, awaiting a person's check and close: green {last.url} "
                                     f"(attempt {last.attempt}) started {facts['started']}.")
@@ -1928,6 +2062,8 @@ def _remind(gh: GitHub, env: dict, issue: dict, state: dict | None, records: lis
         "no decisive run was read" if state is None else
         "a red run is not yet written to this issue or its email not yet delivered; it is tried "
         "again" if not reds_told else
+        "the run history could not be read in full (a separate issue says so), so a red run may "
+        "be unseen; no green run is offered for closing until it is read again" if cut else
         "a check-and-close request is not yet recorded as delivered; it is sent again" if later_pending else
         "the issue names no failed run red-main can read" if not _RED_LINE.search(issue.get("body") or "") else
         "a reported red run's start cannot be read, so no green run can be compared with it"

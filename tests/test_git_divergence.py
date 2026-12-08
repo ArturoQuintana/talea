@@ -372,7 +372,9 @@ PINNED = {
     # the one job `test`: the append-only check, the suite, the ledger re-derivation
     "ci.yml": {"sha256": "0a750ba3ff2ff94d554b54640709620f8ce4d6ed78bfc191de205503f57f387c", "writes": None},
     # WRITER: ERCOT's ladder; commits and pushes Data/ercot
-    "ercot.yml": {"sha256": "04cbebc22cc5d7d92711fe48ffd9bb17090c78d43c2174cb87b577868742b508", "writes": "ercot"},
+    "ercot.yml": {"sha256": "4ed79486c40875623693cb32e76cf81e0afbe561979cc293ab34474f8d940ad6", "writes": "ercot"},
+    # read-only: starts ercot.yml on the server's morning pushes when ERCOT's next receipt is missing
+    "ercot-kicker.yml": {"sha256": "de9bab87c45f27fae0e21314726a4f246d39abdfe00df67deb58d506016b1927", "writes": None},
     # read-only: starts jp.yml on the server's evening push when JP's next receipt is missing (D-44)
     "jp-kicker.yml": {"sha256": "b038c666f4ea7f62a09556d6e18e58e0773b3cf79359848a9a953ca91db4cdf8", "writes": None},
     # WRITER: JP's ladder; commits and pushes Data/jp
@@ -386,7 +388,7 @@ PINNED = {
     # read-only: when each receipt reached GitHub, against its deadline (register T-35)
     "receipt-push-times.yml": {"sha256": "163041dfab1ed9da37ed528941072195074069a2dd9d04856f969ee41de0ae9e", "writes": None},
     # read-only on the repository: the red-main alert (issues and email)
-    "red-main.yml": {"sha256": "fa78d471dc938586b5c30cea8470b2eaacdbea48e28bde50297a06eadb891a6b", "writes": None},
+    "red-main.yml": {"sha256": "b1bb18c2681edeb81dea471cd7acf42208b48e252f165c60cf373abba1fcfe67", "writes": None},
     # read-only: D-36's trigger T2, a receipt stamped within 60 s of its deadline (register T-41)
     "stamp-margin.yml": {"sha256": "3d404f38929485c1f74cdb60755698ee91ba7b7f1a0b50154c4c7b104e1d56d8", "writes": None},
     # read-only: the weekly token-route refresh of Data/esios_prices.json still reaches main
@@ -1208,10 +1210,14 @@ def test_ping_is_wired_to_the_pushed_receipt_only(writer):
 # the receipt the run before it committed, commit the day again, and fail on the
 # conflict. And a tick that hung would hold the group past the gate.
 
-def _refresh_runner(tmp_path: Path, *, shape: str = "branch", case: str = "moved") -> tuple[Path, Path, str]:
+def _refresh_runner(tmp_path: Path, *, shape: str = "branch", case: str = "moved", market: str = "jp",
+                    depth: int = 1) -> tuple[Path, Path, str]:
     """origin, and a runner as actions/checkout leaves it: a shallow clone at the
-    commit the run was created at, with branch main checked out (a scheduled or
-    dispatched run on main) or a detached HEAD. Then `case`:
+    commit the run was created at (depth 1, as actions/checkout makes it, by
+    default; Codex, ERCOT kicker design round 2: the fixture once asked for
+    depth 2), with branch main checked out (a scheduled or dispatched run on
+    main) or a detached HEAD. History is seeded first, so the depth is real.
+    `market`'s receipts file is the one that moves. Then `case`:
       moved     another run pushed JP's receipt to main since (the usual race);
       diverged  the runner's commit is not part of main at all;
       rewound   main was moved back to the parent of the runner's commit.
@@ -1222,14 +1228,17 @@ def _refresh_runner(tmp_path: Path, *, shape: str = "branch", case: str = "moved
     subprocess.run(["git", "clone", "-q", str(origin), str(seed)], check=True, capture_output=True)
     _git(seed, "config", "user.email", "t@t"); _git(seed, "config", "user.name", "t")
     _git(seed, "checkout", "-q", "-b", "main")
-    _write(seed, "Data/jp/receipts.jsonl", "jp-1\n")
+    _write(seed, "Data/es/receipts.jsonl", "es-0\n")
+    _git(seed, "add", "-A"); _git(seed, "commit", "-qm", "older"); _git(seed, "push", "-q", "origin", "main")
+    _write(seed, f"Data/{market}/receipts.jsonl", f"{market}-1\n")
     _git(seed, "add", "-A"); _git(seed, "commit", "-qm", "seed"); _git(seed, "push", "-q", "origin", "main")
     if case == "rewound":
         _write(seed, "Data/es/receipts.jsonl", "es-1\n")
         _git(seed, "add", "-A"); _git(seed, "commit", "-qm", "later"); _git(seed, "push", "-q", "origin", "main")
     runner = tmp_path / "runner"
-    subprocess.run(["git", "clone", "-q", "--depth", "2", "-b", "main", f"file://{origin}", str(runner)],
+    subprocess.run(["git", "clone", "-q", "--depth", str(depth), "-b", "main", f"file://{origin}", str(runner)],
                    check=True, capture_output=True)
+    assert _git(runner, "rev-list", "--count", "HEAD") == str(depth)
     if shape == "detached":
         _git(runner, "checkout", "-q", "--detach")
     if case == "diverged":
@@ -1239,46 +1248,107 @@ def _refresh_runner(tmp_path: Path, *, shape: str = "branch", case: str = "moved
     if case == "rewound":
         _git(seed, "push", "-q", "--force", "origin", "HEAD~1:main")
     else:
-        _write(seed, "Data/jp/receipts.jsonl", "jp-1\njp-2\n")
-        _git(seed, "commit", "-qam", "data: jp tick"); _git(seed, "push", "-q", "origin", "main")
+        _write(seed, f"Data/{market}/receipts.jsonl", f"{market}-1\n{market}-2\n")
+        _git(seed, "commit", "-qam", f"data: {market} tick"); _git(seed, "push", "-q", "origin", "main")
     return origin, runner, _git(origin, "rev-parse", "main")
 
 
-def _run_refresh(runner: Path, path: str | None = None) -> subprocess.CompletedProcess:
+REFRESHING = ["jp.yml", "ercot.yml"]          # the writers whose tick job refreshes to main first
+
+
+def _run_refresh(runner: Path, path: str | None = None, writer: str = "jp.yml") -> subprocess.CompletedProcess:
     """The step as Actions runs it, with its retry sleep made instant; the
     script itself is not altered."""
-    step = _step("jp.yml", "Refresh to main")
+    step = _step(writer, "Refresh to main")
     env = dict(os.environ, PATH=path) if path else None
     return subprocess.run([*conftest.github_shell(step), "sleep() { :; }\n" + step["run"]],
                           cwd=runner, capture_output=True, text=True, env=env)
 
 
+@pytest.mark.parametrize("depth", [1, 2])
 @pytest.mark.parametrize("shape", ["branch", "detached"])
-def test_jp_ticks_on_main_as_it_is_when_the_job_starts(tmp_path, shape):
-    origin, runner, tip = _refresh_runner(tmp_path, shape=shape)
+@pytest.mark.parametrize("writer", REFRESHING)
+def test_a_writer_ticks_on_main_as_it_is_when_the_job_starts(tmp_path, writer, shape, depth):
+    """A run queued behind the writer that published the day's primary: after
+    the refresh its tree holds that receipt line exactly once, so the tick,
+    idempotent by (target, strategy, version) (tests/test_loop.py::
+    test_tick_idempotent_one_receipt_per_target), adds no second one. Other
+    legitimate changes (a settlement of earlier days) are still the tick's."""
+    market = WRITER_WORKFLOWS[writer]
+    origin, runner, tip = _refresh_runner(tmp_path, shape=shape, market=market, depth=depth)
     created_at = _git(runner, "rev-parse", "HEAD")
-    r = _run_refresh(runner)
+    assert (runner / f"Data/{market}/receipts.jsonl").read_text() == f"{market}-1\n"
+    r = _run_refresh(runner, writer=writer)
     assert r.returncode == 0, r.stdout + r.stderr
     assert _git(runner, "rev-parse", "HEAD") == tip
-    assert (runner / "Data/jp/receipts.jsonl").read_text() == "jp-1\njp-2\n", \
-        "the tick must see the receipt the run before it pushed"
+    lines = (runner / f"Data/{market}/receipts.jsonl").read_text().splitlines()
+    assert lines == [f"{market}-1", f"{market}-2"] and lines.count(f"{market}-2") == 1, \
+        "the tick must see the receipt the run before it pushed, once"
     assert f"tick tree: main at {tip} (the run was created at {created_at})" in r.stdout
     assert _git(runner, "status", "--porcelain") == ""
 
 
+def test_a_queued_ercot_writer_refreshes_and_its_tick_adds_no_second_receipt(tmp_path):
+    """Review round 1 (Codex LOW 5): end to end with a VALID receipt. A writer
+    run checked out before its predecessor pushed the next Chicago day's
+    PRIMARY (a dispatch queued behind a rung, or the reverse) refreshes, then
+    ticks: the tick finds the receipt already committed and adds no second
+    line for that target and strategy."""
+    from datetime import date, datetime, timedelta
+    import talea.loop as loop
+    day = date(2026, 12, 7)
+    hist = {f"{(day - timedelta(days=i)).isoformat()}T{h:02d}": 30.0 + i + (-20 if h in (3, 4) else 25 if h in (18, 19) else 0)
+            for i in range(35) for h in range(24)}
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", "-q", str(origin), str(seed)], check=True, capture_output=True)
+    _git(seed, "config", "user.email", "t@t"); _git(seed, "config", "user.name", "t")
+    _git(seed, "checkout", "-q", "-b", "main")
+    _write(seed, "Data/es/receipts.jsonl", "es-0\n")
+    _git(seed, "add", "-A"); _git(seed, "commit", "-qm", "older"); _git(seed, "push", "-q", "origin", "main")
+    def market(repo):
+        return loop.Market.make("ercot", "America/Chicago", fetch=None, deadline_hour=10, currency="USD",
+                                root=repo / "Data")
+    loop.save_prices(hist, market(seed).prices_path)
+    _git(seed, "add", "-A"); _git(seed, "commit", "-qm", "prices"); _git(seed, "push", "-q", "origin", "main")
+    runner = tmp_path / "runner"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", "-b", "main", f"file://{origin}", str(runner)],
+                   check=True, capture_output=True)
+    at = datetime(2026, 12, 7, 4, 1, tzinfo=market(seed).tz)               # the 04:00 CT push's dispatch
+    first = loop.tick(market=market(seed), fetch=lambda a, b: hist, now_fn=lambda: at)
+    primary = [r for r in first["committed"] if r["strategy"] == "battery-2h2h-persistence"]
+    assert primary and primary[0]["target"] == "2026-12-08"
+    _git(seed, "add", "-A"); _git(seed, "commit", "-qm", "data: ercot tick"); _git(seed, "push", "-q", "origin", "main")
+    assert not market(runner).receipts_path.exists()                       # checked out before the push
+    r = _run_refresh(runner, writer="ercot.yml")
+    assert r.returncode == 0, r.stdout + r.stderr
+    later = at + timedelta(minutes=20)
+    second = loop.tick(market=market(runner), fetch=lambda a, b: hist, now_fn=lambda: later)
+    assert second["committed"] == [], second
+    lines = [json.loads(l) for l in market(runner).receipts_path.read_text().splitlines()]
+    keys = [(x["target"], x["strategy"], x["strategy_version"]) for x in lines]
+    assert len(keys) == len(set(keys)) and ("2026-12-08", "battery-2h2h-persistence", "1") in keys
+
+
+@pytest.mark.parametrize("depth", [1, 2])
 @pytest.mark.parametrize("case", ["diverged", "rewound"])
 @pytest.mark.parametrize("shape", ["branch", "detached"])
-def test_jp_refresh_fails_loudly_unless_the_tree_is_main(tmp_path, shape, case):
+@pytest.mark.parametrize("writer", REFRESHING)
+def test_a_writer_s_refresh_fails_loudly_unless_the_tree_is_main(tmp_path, writer, shape, case, depth):
     """Rewound: main moved back behind this run's commit. A fast-forward merge
     says "Already up to date" there and leaves the old tree (review, round 1);
-    the step must see the tree is not main and stop before the tick."""
-    origin, runner, tip = _refresh_runner(tmp_path, shape=shape, case=case)
+    the step must see the tree is not main and stop before the tick. From a
+    depth-one checkout the parent is not in the runner's history, so the
+    merge itself refuses (no fast-forward): it stops before the tick too."""
+    market = WRITER_WORKFLOWS[writer]
+    origin, runner, tip = _refresh_runner(tmp_path, shape=shape, case=case, market=market, depth=depth)
     before = _git(runner, "rev-parse", "HEAD")
-    r = _run_refresh(runner)
+    r = _run_refresh(runner, writer=writer)
     assert r.returncode != 0, r.stdout + r.stderr
     assert _git(runner, "rev-parse", "HEAD") == before
     assert "tick tree:" not in r.stdout
-    if case == "rewound":
+    if case == "rewound" and depth == 2:
         assert f"REFRESH FAILED: the tree is at {before} but main is at {tip}" in r.stdout, r.stdout
 
 
@@ -1299,10 +1369,11 @@ def _flaky_git(tmp_path: Path, fail_fetches: int) -> str:
 
 
 @pytest.mark.parametrize("fails, ok", [(1, True), (2, True), (3, False)])
-def test_jp_refresh_tries_the_fetch_three_times(tmp_path, fails, ok):
-    origin, runner, tip = _refresh_runner(tmp_path)
+@pytest.mark.parametrize("writer", REFRESHING)
+def test_a_writer_s_refresh_tries_the_fetch_three_times(tmp_path, writer, fails, ok):
+    origin, runner, tip = _refresh_runner(tmp_path, market=WRITER_WORKFLOWS[writer])
     before = _git(runner, "rev-parse", "HEAD")
-    r = _run_refresh(runner, path=_flaky_git(tmp_path, fails))
+    r = _run_refresh(runner, path=_flaky_git(tmp_path, fails), writer=writer)
     assert (tmp_path / "fetches").read_text().strip() == str(min(fails + 1, 3))
     if ok:
         assert r.returncode == 0, r.stdout + r.stderr
@@ -1314,16 +1385,27 @@ def test_jp_refresh_tries_the_fetch_three_times(tmp_path, fails, ok):
         assert _git(runner, "rev-parse", "HEAD") == before and "tick tree:" not in r.stdout
 
 
-def test_jp_refresh_comes_after_the_checkout_and_before_the_tick():
+@pytest.mark.parametrize("writer", REFRESHING)
+def test_a_writer_s_refresh_comes_after_the_checkout_and_before_the_tick(writer):
     _private_workflows()
-    text = (WORKFLOWS / "jp.yml").read_text()
+    text = (WORKFLOWS / writer).read_text()
     code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
     tick = _jobs(code)["tick"]
     order = [ln.strip() for ln in tick.splitlines() if re.match(r"^      - (name|uses|run):", ln)]
     i = order.index("- uses: actions/checkout@v4")
     assert order[i + 1] == "- name: Refresh to main as it is now, before the tick", order
-    assert [n for n, ln in enumerate(order) if "JP tick" in ln][0] > i + 1
+    word = f"{WRITER_WORKFLOWS[writer].upper()} tick"
+    assert [n for n, ln in enumerate(order) if word in ln][0] > i + 1
     assert code.count("Refresh to main") == 1, "only the tick job refreshes; the key probe never ticks"
+
+
+def test_the_two_writers_refresh_with_the_same_script():
+    """One step, two copies: the script must stay identical so they cannot drift."""
+    assert _step("jp.yml", "Refresh to main") == _step("ercot.yml", "Refresh to main")
+
+
+def test_every_writer_refreshes():
+    assert sorted(REFRESHING) == sorted(WRITER_WORKFLOWS)
 
 
 PING = "Dead-man ping, only after this run pushed the next JP day's primary receipt"
@@ -1347,10 +1429,11 @@ WRITER_BOUNDS = {
         "ping": PING,
     },
     "ercot.yml": {
-        "job": range(20, 21),           # exactly 20 (register T-51)
+        "job": range(22, 23),           # exactly 22 (T-51's 20, amended by the ERCOT kicker's design: the refresh)
         "steps": [
             ("Drill (manual run only), fails before the tick", 1),
             ("actions/checkout@v4", 2),
+            ("Refresh to main as it is now, before the tick", 2),
             ("astral-sh/setup-uv@v5", 1),
             ("uv sync --no-dev", 2),
             ("ERCOT tick (fetch + settle + commit into Data/ercot)", 7),
@@ -1475,15 +1558,33 @@ _ONLY = {
          "        timeout-minutes: 7\n        shell: bash\n        run: uv run --no-dev python -m talea tick --market jp"),
     ],
     "ercot.yml": [
-        # 18 > 18 - 2: ERCOT's margin (and off its exact 20)
-        (JOB_BOUND, "    timeout-minutes: 18\n    # THE PUSH CREDENTIAL"),
+        # 20 > 21 - 2: ERCOT's margin (and off its exact 22); and its old 20
+        (JOB_BOUND, "    timeout-minutes: 21\n    # THE PUSH CREDENTIAL"),
+        (JOB_BOUND, "    timeout-minutes: 20\n    steps: []\n    # THE PUSH CREDENTIAL"),
+        # the refresh's bound raised past the sum (21 > 22 - 2), or dropped
+        ("      - name: Refresh to main as it is now, before the tick\n        timeout-minutes: 2\n",
+         "      - name: Refresh to main as it is now, before the tick\n        timeout-minutes: 3\n"),
+        ("      - name: Refresh to main as it is now, before the tick\n        timeout-minutes: 2\n",
+         "      - name: Refresh to main as it is now, before the tick\n"),
         # the tick's 7 minutes back to JP's 5
         ("        timeout-minutes: 7\n", "        timeout-minutes: 5\n"),
         # a continue-on-error on ERCOT's tick, which has no ping to excuse one
         ("        timeout-minutes: 7\n", "        timeout-minutes: 7\n        continue-on-error: true\n"),
     ],
 }
-DISGUISES = [(w, old, new) for w in sorted(WRITER_BOUNDS) for old, new in _BOTH + _ONLY[w]]
+JOB_BOUNDS = {"jp.yml": 20, "ercot.yml": 22}     # each writer's own job bound, as its file has it
+
+
+def _for(writer: str, old: str, new: str) -> tuple[str, str]:
+    """A disguise written against JP's job bound (20), moved onto the writer's
+    own: ERCOT's job is 22 since the refresh joined its steps."""
+    if old == JOB_BOUND and JOB_BOUNDS[writer] != 20:
+        own = f"    timeout-minutes: {JOB_BOUNDS[writer]}\n"
+        return own + "    # THE PUSH CREDENTIAL", new.replace("    timeout-minutes: 20\n", own)
+    return old, new
+
+
+DISGUISES = [(w, *_for(w, old, new)) for w in sorted(WRITER_BOUNDS) for old, new in _BOTH + _ONLY[w]]
 
 
 @pytest.mark.parametrize("writer, old, new", DISGUISES)

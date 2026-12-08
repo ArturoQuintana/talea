@@ -63,8 +63,14 @@ class FakeGitHub:
             i.setdefault("created_at", NOW_Z)
             i.setdefault("closed_at", NOW_Z)
         self.filed = list(filed) + ([issue] if issue else [])
-    def workflow_runs(self, workflow, repo=None, enough=None):
+    def workflow_runs(self, workflow, repo=None, enough=None, stop=None):
+        """All the runs in one read. Why it stopped is `stop_by`: "end" (the
+        history is exhausted) unless a test says "enough" (the provisional
+        test stopped it), as the real client tells it."""
         self.read = (workflow, repo)
+        self.enough = enough
+        if stop is not None:
+            stop["by"] = getattr(self, "stop_by", "end")
         return self.runs
     def issues_since(self, title, since):
         self.since = since
@@ -408,9 +414,9 @@ def test_mirror_runs_are_read_without_the_token_when_github_refuses_it():
 def test_red_main_workflow_is_wired_and_read_only():
     text = private_file(".github/workflows/red-main.yml").read_text()
     assert re.search(r"workflow_run:\s*\n\s*workflows: \[ci, origin-liveness, mirror-freshness, receipt-push-times, "
-                     r"write-gap, stamp-margin, main-push-provenance, jp-kicker, token-route-freshness\]", text), \
+                     r"write-gap, stamp-margin, main-push-provenance, jp-kicker, token-route-freshness, ercot-kicker\]", text), \
         ("must run after every CI, origin-liveness, mirror-freshness, receipt-push-times, write-gap, "
-         "stamp-margin, main-push-provenance, jp-kicker and token-route-freshness run")
+         "stamp-margin, main-push-provenance, jp-kicker, token-route-freshness and ercot-kicker run")
     assert "branches: [main]" in text
     assert re.search(r'- cron:\s*"\d+ \d+ \* \* \*"', text), "must repeat daily while red"
     assert "workflow_dispatch" in text and "--drill" in text, "must be drillable on demand"
@@ -497,7 +503,7 @@ def test_a_red_freshness_run_opens_its_own_issue_and_says_what_red_means():
     assert _go(gh, "workflow_run", target=rma.FRESHNESS) == 0
     assert gh.log == [("create", rma.FRESHNESS.title, "owner")]
     assert gh.read == ("mirror-freshness.yml", None)
-    assert len({t.title for t in rma.TARGETS.values()}) == len(rma.TARGETS) == 11
+    assert len({t.title for t in rma.TARGETS.values()}) == len(rma.TARGETS) == 12
     assert "mirror freshness RED on the mirror" in FakeSMTP.sent[-1]["Subject"]
     still = rma.build_email("email_still_red", {"days": 1, "failed_runs": 3},
                             sender="a@example.test", to="b@example.test", target=rma.FRESHNESS)
@@ -805,7 +811,7 @@ def _issue_of(target) -> dict:
 
 
 def test_exactly_the_kicker_and_the_token_route_check_are_placed_by_attempt():
-    assert sorted(k for k, t in rma.TARGETS.items() if t.by_attempt) == ["kicker", "token-route"]
+    assert sorted(k for k, t in rma.TARGETS.items() if t.by_attempt) == ["ercot-kicker", "kicker", "token-route"]
 
 
 @pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
@@ -853,7 +859,7 @@ def test_a_kicker_module_that_cannot_load_keeps_the_issue_and_fails_red_main(mon
     (broken / "jp_kicker.py").write_text("raise SyntaxError('broken on purpose')\n")
     (broken / "red_main_alert.py").write_text("")
     monkeypatch.setattr(rma, "__file__", str(broken / "red_main_alert.py"))
-    monkeypatch.setattr(rma, "_KICKER_MODULE", None)
+    monkeypatch.setattr(rma, "_KICKER_MODULES", {})
     healed = _krun("success", "2026-11-09T23:10:00Z", "d" * 40)
     gh = FakeGitHub([healed, KICK_RED], issue=_kicker_issue())
     assert _go(gh, "workflow_run", target=rma.KICKER) == 1
@@ -1378,10 +1384,10 @@ class CutGitHub(FakeGitHub):
     def __init__(self, runs, where, **kw):
         super().__init__(runs, **kw)
         self.where = where
-    def workflow_runs(self, workflow, repo=None, enough=None):
+    def workflow_runs(self, workflow, repo=None, enough=None, stop=None):
         if self.where == "runs":
             raise rma.HistoryCut(f"the run history of {workflow}", self.runs)
-        return super().workflow_runs(workflow, repo, enough)
+        return super().workflow_runs(workflow, repo, enough, stop)
     def issues_since(self, title, since):
         if self.where == "issues":
             raise rma.HistoryCut("the issues")
@@ -2375,7 +2381,11 @@ def test_every_writer_round_trips(target, attempt):
     assert rma.named_at(run, rma.named_attempts(line))
     assert rma.latest_reported_red(f"- Latest failing run: {line}") == (rma._at(run["run_started_at"]), run["html_url"])
     amb = rma.red_line(target, run, ambiguous=True)
-    assert "(attempt unknown, failure, event)" in amb and rma.named_attempts(amb)[run["html_url"]].unknown
+    if attempt is None:                  # the attempt unreadable: told as unknown
+        assert "(attempt unknown, failure, event)" in amb and rma.named_attempts(amb)[run["html_url"]].unknown
+    else:                                # the attempt known, its start unplaceable: keeps its number
+        assert f"(attempt {attempt}, failure, start unknown)" in amb and rma.UNPLACED_START in amb
+        assert rma.named_attempts(amb)[run["html_url"]].tagged == frozenset({attempt})
     assert rma.latest_reported_red(f"- {amb}") is None, "a failure that cannot be placed compares with no green"
     green = _gr("success", "2026-11-09T18:00:00Z", 104, attempt or 1)
     for kind in ("pending", "sent"):
@@ -3303,3 +3313,419 @@ def test_a_closed_incident_s_batch_record_still_covers_its_red(target):
     for event in ("workflow_run", "schedule"):
         assert _go(gh, event, target=target) == 0
         assert not any(e[0] == "create" and e[1] == target.title for e in gh.log) and FakeSMTP.sent == []
+
+
+# --- the twelfth target: ERCOT's kicker; and the history proof (ERCOT kicker design) ---
+
+def _ek(conclusion: str, started: str, run_id: int, attempt=1) -> dict:
+    return _gr(conclusion, started, run_id, attempt)
+
+
+@pytest.mark.parametrize("started, counts", [
+    ("2026-11-09T06:00:00Z", True),      # 00:00 CST
+    ("2026-11-09T10:00:30Z", True),      # 04:00 CST, the 11:00 Madrid push
+    ("2026-11-09T15:29:59Z", True),
+    ("2026-11-09T15:30:00Z", False),     # 09:30 CST
+    ("2026-11-09T16:01:20Z", False),     # JP's evening: outside ERCOT's window
+    ("2026-07-09T14:29:59Z", True),      # 09:29:59 CDT
+    ("2026-07-09T14:30:00Z", False),
+    ("2026-11-09T05:59:59Z", False),
+])
+def test_which_ercot_kicker_runs_count(started, counts):
+    assert rma.ercot_kicker_run_counts(_krun("success", started)) is counts
+    assert rma.ercot_kicker_run_counts(_krun("failure", started)) is True       # a red counts at any hour
+
+
+def test_red_main_s_ercot_window_is_the_kicker_s_own():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ercot_kicker_for_red_main", ROOT / "scripts" / "ercot_kicker.py")
+    ek = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ek)
+    start = datetime(2026, 11, 1, tzinfo=timezone.utc)          # the fall-back Sunday, then a winter day
+    for m in range(2 * 24 * 60):
+        at = start + timedelta(minutes=m)
+        assert rma.ercot_kicker_run_counts(_krun("success", at.strftime("%Y-%m-%dT%H:%M:%SZ"))) is ek.in_window(at), at
+
+
+def test_the_ercot_kicker_target_is_placed_by_attempt_and_reads_its_workflow():
+    t = rma.TARGETS["ercot-kicker"]
+    assert t is rma.ERCOT_KICKER and t.by_attempt and t.counts is rma.ercot_kicker_run_counts
+    assert t.workflow == "ercot-kicker.yml" and t.title == "ERCOT's kicker is red"
+    gh = FakeGitHub([_ek("failure", "2026-11-10T10:00:30Z", 301)])
+    assert _go(gh, "workflow_run", target=t) == 0
+    assert gh.read == ("ercot-kicker.yml", None)
+    assert _target_log(gh, t) == [("create", t.title, "owner")]
+    assert "ERCOT kicker RED on main" in FakeSMTP.sent[-1]["Subject"]
+
+
+def test_an_in_window_green_ercot_kicker_run_asks_for_a_check_and_close():
+    red = _ek("failure", "2026-11-09T10:00:30Z", 301)
+    morning_green = _ek("success", "2026-11-09T11:30:30Z", 302)        # 05:30 CST, after the red
+    evening_green = _ek("success", "2026-11-09T16:01:20Z", 303)        # outside ERCOT's window
+    gh = FakeGitHub([evening_green, morning_green, red], issue=_incident(rma.ERCOT_KICKER, red))
+    assert _go(gh, "workflow_run", target=rma.ERCOT_KICKER) == 0
+    assert _checks(gh) == [("pending", morning_green["html_url"]), ("sent", morning_green["html_url"])]
+    assert not any(e[0] == "close" for e in gh.log)
+
+
+def test_red_main_workflow_also_reports_the_ercot_kicker():
+    name = re.search(r"^name:\s*(\S+)\s*$",
+                     private_file(".github/workflows/ercot-kicker.yml").read_text(), re.M).group(1)
+    assert name == "ercot-kicker"
+    text = private_file(".github/workflows/red-main.yml").read_text()
+    listed = re.search(r"workflow_run:\s*\n\s*workflows: \[([^\]]*)\]", text).group(1)
+    assert name in [w.strip() for w in listed.split(",")]
+    step, indent = _step_alone(text, "Report ERCOT's kicker (issue + email)")
+    key = " " * (indent + 2)
+    assert re.search(rf"^{key}if: \$\{{\{{ always\(\) && !inputs\.drill \}}\}}[ ]*$", step, re.M), step
+    assert re.search(rf"^{key}run: uv run --no-project python scripts/red_main_alert\.py "
+                     rf"--target ercot-kicker[ ]*$", step, re.M), step
+
+
+def test_every_report_step_runs_whatever_the_others_did():
+    """Q8 (Codex): one target failing never skips another's step."""
+    text = private_file(".github/workflows/red-main.yml").read_text()
+    names = re.findall(r"^\s*- name: (Report .*)$", text, re.M)
+    assert len(names) >= 12, names
+    for name in names[1:]:                     # the first step has none before it to skip it
+        step, indent = _step_alone(text, name)
+        assert re.search(r"^\s*if: \$\{\{ always\(\)", step, re.M), name
+
+
+def _scripts_with(tmp_path, broken: str) -> Path:
+    """A copy of the kicker scripts beside a red_main_alert.py, with `broken` unloadable."""
+    d = tmp_path / "scripts"
+    d.mkdir()
+    for f in ("kicker.py", "jp_kicker.py", "ercot_kicker.py"):
+        (d / f).write_text((ROOT / "scripts" / f).read_text())
+    (d / broken).write_text("raise SyntaxError('broken on purpose')\n")
+    (d / "red_main_alert.py").write_text("")
+    return d
+
+
+@pytest.mark.parametrize("broken, hurt, whole", [("ercot_kicker.py", "ercot-kicker", "kicker"),
+                                                   ("jp_kicker.py", "kicker", "ercot-kicker")])
+def test_one_broken_kicker_entry_point_never_hurts_the_other_target(monkeypatch, tmp_path, capsys,
+                                                                    broken, hurt, whole):
+    d = _scripts_with(tmp_path, broken)
+    monkeypatch.setattr(rma, "__file__", str(d / "red_main_alert.py"))
+    monkeypatch.setattr(rma, "_KICKER_MODULES", {})
+    with pytest.raises(rma.KickerUnreadable):
+        rma.TARGETS[hurt].counts({"conclusion": "success", "run_started_at": "2026-11-09T10:00:30Z"})
+    assert rma.TARGETS[whole].counts({"conclusion": "failure"}) is True          # it loads, on its own
+
+
+def test_a_broken_ercot_entry_point_still_reports_reds_and_fails_red_main(monkeypatch, tmp_path, capsys):
+    d = _scripts_with(tmp_path, "ercot_kicker.py")
+    monkeypatch.setattr(rma, "__file__", str(d / "red_main_alert.py"))
+    monkeypatch.setattr(rma, "_KICKER_MODULES", {})
+    gh = FakeGitHub([_ek("success", "2026-11-10T11:30:30Z", 402), _ek("failure", "2026-11-10T10:00:30Z", 401)])
+    assert _go(gh, "workflow_run", target=rma.ERCOT_KICKER) == 1
+    assert _target_log(gh, rma.ERCOT_KICKER) == [("create", rma.ERCOT_KICKER.title, "owner")]
+    assert "scripts/ercot_kicker.py could not be loaded (SyntaxError)" in capsys.readouterr().out
+    assert _checks(gh) == []                                     # greens count as nothing
+
+
+def test_a_broken_entry_point_with_an_empty_listing_files_nothing_and_fails(monkeypatch, tmp_path, capsys):
+    """Eligibility moved ahead of the read (into its stopping test): an empty
+    listing must still reach the handler, file nothing, and fail red-main."""
+    d = _scripts_with(tmp_path, "ercot_kicker.py")
+    monkeypatch.setattr(rma, "__file__", str(d / "red_main_alert.py"))
+    monkeypatch.setattr(rma, "_KICKER_MODULES", {})
+    gh = FakeGitHub([])
+    assert _go(gh, "workflow_run", target=rma.ERCOT_KICKER) == 1
+    assert _target_log(gh, rma.ERCOT_KICKER) == []
+    assert "could not be loaded" in capsys.readouterr().out
+
+
+# The provisional stop: only a COUNTED success stops the read
+
+def test_an_outside_window_green_never_stops_a_kicker_s_history_read():
+    since = NOW - timedelta(days=rma.LOOKBACK_DAYS)
+    old_out = _krun("success", "2026-11-01T10:00:30Z")          # JP: outside its window
+    old_in = _krun("success", "2026-11-01T16:01:30Z")           # JP: inside
+    red = _krun("failure", "2026-11-05T16:01:30Z")
+    assert rma.enough_history([red, old_out], since)                              # the plain rule would stop
+    assert not rma.enough_history([red, old_out], since, rma.kicker_run_counts)    # a kicker's does not
+    assert rma.enough_history([red, old_out, old_in], since, rma.kicker_run_counts)
+
+
+def test_the_read_passes_the_target_s_counts_to_its_stopping_test():
+    gh = FakeGitHub([_krun("failure", "2026-11-09T16:01:20Z")])
+    _go(gh, "workflow_run", target=rma.KICKER)
+    out_green = _krun("success", "2026-11-01T10:00:30Z")
+    assert gh.enough([KICK_RED, out_green]) is False
+
+
+# The re-check on the list the decision reads (rounds 2-4)
+
+def _fault_opened(gh, target) -> bool:
+    return any(e[0] == "create" and e[1] == rma.history_title(target) for e in gh.log)
+
+
+@pytest.mark.parametrize("target", [rma.KICKER, rma.ERCOT_KICKER], ids=lambda t: t.label)
+def test_a_newer_attempt_s_out_of_window_event_replacing_the_stopping_green_is_a_cut(target):
+    """Paging stopped at a counted green (before `since`); the triggering event
+    is a newer attempt of that same run, a green OUTSIDE the window. After
+    reconciliation the stopping green no longer counts, so the oldest counted
+    decisive run is the red: the history is a cut, never complete."""
+    inside = "2026-11-01T16:01:30Z" if target is rma.KICKER else "2026-11-01T11:00:30Z"
+    outside = "2026-11-09T10:00:30Z" if target is rma.KICKER else "2026-11-09T16:01:30Z"
+    boundary = _gr("success", inside, 500)
+    red = _gr("failure", "2026-11-09T09:00:00Z" if target is rma.ERCOT_KICKER else "2026-11-09T16:30:00Z", 501)
+    event = dict(boundary, run_attempt=2, run_started_at=outside, updated_at=outside)
+    gh = FakeGitHub([red, boundary], issue=_incident(target, red))
+    gh.stop_by = "enough"
+    assert _go(gh, "workflow_run", target=target, trigger=event) == 1
+    assert _fault_opened(gh, target) and _checks(gh) == []
+
+
+@pytest.mark.parametrize("target", [rma.KICKER, rma.ERCOT_KICKER], ids=lambda t: t.label)
+def test_a_stopping_green_re_run_in_window_but_after_a_red_is_a_cut(target):
+    """The stopping green stays in-window after its re-run, but its new attempt
+    start sorts it AHEAD of a red: the oldest decisive run is then the red, and
+    the history is a cut (Codex, round 3)."""
+    if target is rma.KICKER:
+        first, red_at, again = "2026-11-01T16:01:30Z", "2026-11-01T17:00:00Z", "2026-11-01T18:00:00Z"
+    else:
+        first, red_at, again = "2026-11-01T11:00:30Z", "2026-11-01T12:00:00Z", "2026-11-01T13:00:00Z"
+    boundary = dict(_gr("success", first, 600), run_attempt=2, run_started_at=again)
+    red = _gr("failure", red_at, 601)
+    gh = FakeGitHub([red, boundary])
+    gh.stop_by = "enough"
+    assert _go(gh, "workflow_run", target=target) == 1
+    assert _fault_opened(gh, target)
+
+
+@pytest.mark.parametrize("target", [rma.KICKER, rma.ERCOT_KICKER], ids=lambda t: t.label)
+def test_a_young_history_ending_on_a_short_page_is_complete_not_a_cut(target):
+    """A new kicker's first days (ERCOT's on day one): the listing ends on a
+    short page with nothing before `since`. Exhausted, so complete (round 4)."""
+    at = "2026-11-09T16:01:30Z" if target is rma.KICKER else "2026-11-09T10:00:30Z"
+    gh = FakeGitHub([_gr("failure", at, 700)])
+    gh.stop_by = "end"
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert not _fault_opened(gh, target)
+    assert _target_log(gh, target) == [("create", target.title, "owner")]
+
+
+@pytest.mark.parametrize("target", [rma.KICKER, rma.ERCOT_KICKER], ids=lambda t: t.label)
+def test_a_provisional_stop_that_still_holds_after_reconciliation_is_complete(target):
+    inside = "2026-11-01T16:01:30Z" if target is rma.KICKER else "2026-11-01T11:00:30Z"
+    red_at = "2026-11-09T16:30:00Z" if target is rma.KICKER else "2026-11-09T10:00:30Z"
+    gh = FakeGitHub([_gr("failure", red_at, 801), _gr("success", inside, 800)])
+    gh.stop_by = "enough"
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert not _fault_opened(gh, target)
+
+
+# A newer event without its own start never inherits the older attempt's
+
+def test_a_winning_event_never_inherits_the_listed_attempt_s_start():
+    row = _gr("success", "2026-11-09T16:01:20Z", 900)
+    event = {k: v for k, v in dict(row, run_attempt=2, conclusion="failure").items() if k != "run_started_at"}
+    runs, trigger = rma.reconcile_attempt([row], event)
+    assert trigger is None and len(runs) == 1
+    assert runs[0]["run_attempt"] == 2 and runs[0]["run_started_at"] is None
+    assert rma.trusted_start(runs[0]) is None
+
+
+@pytest.mark.parametrize("target", [rma.KICKER, rma.ERCOT_KICKER], ids=lambda t: t.label)
+def test_a_red_event_with_no_start_of_its_own_is_reported_as_unplaced(target):
+    at = "2026-11-09T16:01:20Z" if target is rma.KICKER else "2026-11-09T10:00:30Z"
+    row = _gr("success", at, 901)
+    event = {k: v for k, v in dict(row, run_attempt=2, conclusion="failure").items() if k != "run_started_at"}
+    gh = FakeGitHub([row])
+    assert _go(gh, "workflow_run", target=target, trigger=event) == 0
+    body = gh.open_issue(target.title)["body"]
+    assert rma.UNPLACED_START in body and "901@2" in body and "901@unknown" not in body
+    assert _checks(gh) == []
+    # one key, one line in the first red email, with its numeric attempt (review round 1, LOW 3)
+    red = [m for m in FakeSMTP.sent if " RED " in m["Subject"]]
+    assert len(red) == 1
+    content = red[0].get_content()
+    assert content.count(row["html_url"]) == 1
+    assert f"(attempt 2, failure, start unknown: {rma.UNPLACED_START})" in content      # round 2, LOW
+    assert "attempt unknown" not in content
+
+
+def test_a_green_event_with_no_start_counts_as_nothing_for_a_kicker():
+    row = _gr("failure", "2026-11-09T16:01:20Z", 902)
+    event = {k: v for k, v in dict(row, run_attempt=2, conclusion="success").items() if k != "run_started_at"}
+    gh = FakeGitHub([row], issue=_incident(rma.KICKER, row))
+    assert _go(gh, "workflow_run", target=rma.KICKER, trigger=event) == 0
+    assert _checks(gh) == []
+
+
+# A known history cut withholds BOTH close signals, even after an earlier request
+
+@pytest.mark.parametrize("target", BY_ATTEMPT + [rma.ERCOT_KICKER], ids=lambda t: t.label)
+def test_a_history_cut_withholds_the_check_and_close_request(target):
+    red = _gr("failure", "2026-11-09T10:00:00Z", 1001)
+    at = {"kicker": "2026-11-09T16:01:20Z", "ercot kicker": "2026-11-09T11:30:30Z"}.get(target.label,
+                                                                                        "2026-11-09T11:00:00Z")
+    green = _gr("success", at, 1002)
+    gh = CutGitHub([green, red], issue=_incident(target, red), where="runs")
+    _go(gh, "workflow_run", target=target)
+    assert _checks(gh) == []
+    assert _fault_opened(gh, target)
+
+
+@pytest.mark.parametrize("target", BY_ATTEMPT + [rma.ERCOT_KICKER], ids=lambda t: t.label)
+def test_a_history_cut_withholds_the_awaiting_close_reminder_even_after_a_request(target):
+    red = _gr("failure", "2026-11-09T10:00:00Z", 1011)
+    at = {"kicker": "2026-11-09T16:01:20Z", "ercot kicker": "2026-11-09T11:30:30Z"}.get(target.label,
+                                                                                        "2026-11-09T11:00:00Z")
+    green = _gr("success", at, 1012)
+    issue = _incident(target, red, comments=[_check("pending", green), _check("sent", green)])
+    FakeSMTP.sent.clear()
+    gh = CutGitHub([green, red], issue=issue, where="runs")
+    _go(gh, "schedule", target=target)
+    subjects = [m["Subject"] for m in FakeSMTP.sent]
+    assert not any("awaiting a person's close" in x for x in subjects), subjects
+    assert any("needs a person" in x for x in subjects), subjects
+    assert any("could not be read in full" in m.get_content() for m in FakeSMTP.sent)
+
+
+def test_the_check_and_close_email_lists_what_to_check_before_closing():
+    msg = rma.build_email("email_check_and_close", {"run_url": "u", "attempt": "1", "started": "s",
+                                                    "red_url": "r", "issue_url": "i", "sha": ""},
+                          sender="a@b", to="c@d", target=rma.ERCOT_KICKER).get_content()
+    for words in ("no red run later than this green", "attempt start cannot be read",
+                  "no red email still owed", "re-run (attempt 2 or later)", "re-run of an old green",
+                  "runs created before the issue", "LATEST attempt"):
+        assert words in msg, words
+
+
+@pytest.mark.parametrize("pages, enough, why", [
+    ([1], lambda rs: False, "end"),                              # a short page: exhausted
+    ([100, 1], lambda rs: False, "end"),
+    ([100], lambda rs: True, "enough"),                          # the provisional test stopped it
+    ([100], None, "one page"),
+])
+def test_the_history_read_says_why_it_stopped(pages, enough, why):
+    import json as _json
+    served = iter(pages)
+    class Resp:
+        def __init__(self, n): self.n = n
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self):
+            return _json.dumps({"workflow_runs": [{"conclusion": "success",
+                                                   "created_at": "2026-11-01T00:00:00Z"}] * self.n}).encode()
+    gh = rma.GitHub("o/r", "tok", api="https://api.example.test", _open=lambda req, timeout=None: Resp(next(served)))
+    stop = {}
+    runs = gh.workflow_runs("ercot-kicker.yml", enough=enough, stop=stop)
+    assert stop == {"by": why} and len(runs) == sum(pages)
+
+
+def test_an_unstarted_failure_is_only_one_whose_event_wins():
+    row = _gr("success", "2026-11-09T16:01:20Z", 950)
+    bare = lambda **kw: {k: v for k, v in dict(row, conclusion="failure", **kw).items() if k != "run_started_at"}
+    assert rma.unstarted_failure([row], bare(run_attempt=2))["id"] == 950
+    # an unlisted run (an old run re-run today) is unplaced too, never left to its creation time
+    assert rma.unstarted_failure([], bare(run_attempt=2))["id"] == 950
+    assert rma.unstarted_failure([], bare(run_attempt="x"))["id"] == 950
+    # the listed row at the SAME attempt with a readable start: that start is this attempt's own
+    assert rma.unstarted_failure([dict(row, run_attempt=2)], bare(run_attempt=2)) is None
+    assert rma.unstarted_failure([dict(row, run_attempt=3)], bare(run_attempt=2)) is None   # the listing is newer
+    assert rma.unstarted_failure([row], bare(run_attempt="x")) is None                  # ambiguous_failure's case
+    assert rma.unstarted_failure([row], dict(row, conclusion="failure", run_attempt=2)) is None   # it has a start
+    assert rma.unstarted_failure([row], None) is None
+    assert rma.unstarted_failure([row], bare(run_attempt=2, html_url=""))["html_url"] == row["html_url"]
+
+
+# --- review round 1 (Codex MEDIUM 1, LOW 3; the reader's LOW 1+2) ---
+
+@pytest.mark.parametrize("target", [rma.KICKER, rma.ERCOT_KICKER], ids=lambda t: t.label)
+def test_an_unlisted_old_run_re_run_red_with_no_start_holds_every_close(target):
+    """An old run, re-run today: its red completion event carries no start, and
+    the run is not in the listing. Placed by its first creation it would fall
+    outside the lookback and be lost, and a later green would prompt a close.
+    It is reported as unplaced instead, which holds every check-and-close."""
+    red = _gr("failure", "2026-11-09T16:30:00Z" if target is rma.KICKER else "2026-11-09T10:00:30Z", 1101)
+    green = _gr("success", "2026-11-09T23:10:00Z" if target is rma.KICKER else "2026-11-09T11:30:30Z", 1102)
+    old = {"id": 1100, "html_url": "https://example.test/runs/1100", "conclusion": "failure",
+           "created_at": "2026-10-01T16:01:20Z", "run_attempt": 2, "head_sha": "9" * 40}
+    gh = FakeGitHub([green, red], issue=_incident(target, red))
+    assert _go(gh, "workflow_run", target=target, trigger=old) == 0
+    body = gh.open_issue(target.title)["body"]
+    assert rma.UNPLACED_START in body and "1100@2" in body
+    assert _checks(gh) == [], "an unplaced red holds the request"
+
+
+def test_an_event_at_the_listed_attempt_keeps_that_attempt_s_own_start():
+    """Only an OLDER attempt's start is barred (the design); a listed row at the
+    SAME attempt carries this attempt's own start, so it stays."""
+    row = _gr("failure", "2026-11-09T16:01:20Z", 1200, 2)
+    event = {k: v for k, v in row.items() if k != "run_started_at"}
+    runs, _ = rma.reconcile_attempt([row], event)
+    assert runs[0]["run_started_at"] == row["run_started_at"]
+    assert rma.unstarted_failure([row], event) is None
+
+
+
+# --- review round 2 (Codex MEDIUM and two LOWs) ---
+
+@pytest.mark.parametrize("value", [None, "", "garbage", "2026-11-09T16:01:20"], ids=["null", "empty", "malformed", "no zone"])
+def test_an_unreadable_event_start_never_erases_the_same_attempt_s_listed_start(value):
+    """An explicit null, empty, malformed or zoneless event value would have
+    overwritten the listed row's readable start for the SAME attempt, and
+    unstarted_failure, seeing that listed start, reported nothing: the red sat
+    at its creation time, perhaps outside the lookback. The same-attempt start
+    is kept for every unreadable value, and the run is placed by it."""
+    row = _gr("failure", "2026-11-09T16:01:20Z", 1300, 2)
+    event = dict(row, run_started_at=value)
+    runs, _ = rma.reconcile_attempt([row], event)
+    assert runs[0]["run_started_at"] == row["run_started_at"] and rma.trusted_start(runs[0]) is not None
+    assert rma.unstarted_failure([row], event) is None          # placed by its own start: nothing to hide
+
+
+@pytest.mark.parametrize("value", [None, "", "garbage"], ids=["null", "empty", "malformed"])
+@pytest.mark.parametrize("target", [rma.KICKER, rma.ERCOT_KICKER], ids=lambda t: t.label)
+def test_an_old_re_run_red_with_an_unreadable_start_value_holds_the_close(target, value):
+    """End to end, the case Codex traced: the listed row (attempt 2, readable
+    start) and an event for the same attempt with an unreadable start value.
+    The red stays placed at its start, so it is reported and no close request
+    goes out on the older green."""
+    green = _gr("success", "2026-11-09T23:10:00Z" if target is rma.KICKER else "2026-11-09T11:00:30Z", 1311)
+    red = dict(_gr("failure", "2026-11-09T23:40:00Z" if target is rma.KICKER else "2026-11-09T11:30:30Z", 1312, 2),
+               created_at="2026-10-01T16:01:20Z")                  # an old run, re-run today
+    event = dict(red, run_started_at=value)
+    gh = FakeGitHub([red, green], issue=_incident(target, _gr("failure", "2026-11-09T09:00:00Z", 1310)))
+    assert _go(gh, "workflow_run", target=target, trigger=event) == 0
+    assert _checks(gh) == [], "placed at its creation it would have left the older green to prompt a close"
+
+
+@pytest.mark.parametrize("target", [rma.KICKER, rma.ERCOT_KICKER], ids=lambda t: t.label)
+def test_a_numeric_unplaced_red_with_no_link_still_holds_every_request(target):
+    """Its line starts "a run with no link", which the failed-run parser
+    skips; the unplaced-start marker alone must still hold the request."""
+    run = dict(_gr("failure", "2026-11-09T19:00:00Z", 1320, 2), html_url=None)
+    line = rma.red_line(target, run, ambiguous=True)
+    assert line.startswith("a run with no link (attempt 2, failure, start unknown)")
+    body = f"{_naming(target, F1)}\n- {line}"
+    assert rma.latest_reported_red(body) is None
+
+
+@pytest.mark.parametrize("target", [rma.KICKER, rma.ERCOT_KICKER], ids=lambda t: t.label)
+def test_the_unplaced_status_is_in_the_red_email_on_every_retry(target):
+    """The first send failed; on the retry the run has left the listing. The
+    email still says the start is unknown (read from the body's marker)."""
+    at = "2026-11-09T16:01:20Z" if target is rma.KICKER else "2026-11-09T10:00:30Z"
+    row = _gr("success", at, 1330)
+    event = {k: v for k, v in dict(row, run_attempt=2, conclusion="failure").items() if k != "run_started_at"}
+    gh = FakeGitHub([row])
+    FakeSMTP.refuse = {ENV["ALERT_EMAIL_TO"]}
+    try:
+        assert _go(gh, "workflow_run", env={**ENV, **REPO_ENV}, target=target, trigger=event) == 1   # refused
+    finally:
+        FakeSMTP.refuse = set()
+    issue = gh.open_issue(target.title)
+    assert "<!-- red-main unplaced-start: 1330@2 -->" in issue["body"] and _red_sent(gh) == []
+    FakeSMTP.sent.clear()
+    gh.runs = []                                                                  # gone from the listing
+    assert _go(gh, "schedule", env={**ENV, **REPO_ENV}, target=target) == 0
+    red = [m for m in FakeSMTP.sent if " RED " in m["Subject"]]
+    assert red and f"run 1330 (attempt 2, failure, start unknown: {rma.UNPLACED_START})" in red[0].get_content()
+    assert "1330@2" not in red[0].get_content()
