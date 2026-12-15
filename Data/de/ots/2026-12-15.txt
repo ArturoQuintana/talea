@@ -1,0 +1,3 @@
+esios-paper audit manifest 2026-12-15
+sha256(receipts.jsonl)=f7d0ba3340e05099c628f37667eaee9e72caff7472c60d3add45c7e0375db5fb
+sha256(ledger.jsonl)=8a0d6bd29aee07db93562e778a13bcca96304ff20727f34a3940a382fb062add
