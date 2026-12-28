@@ -433,11 +433,13 @@ PINNED = {
     # read-only: when each receipt reached GitHub, against its deadline (register T-35)
     "receipt-push-times.yml": {"sha256": "163041dfab1ed9da37ed528941072195074069a2dd9d04856f969ee41de0ae9e", "writes": None},
     # read-only on the repository: the red-main alert (issues and email)
-    "red-main.yml": {"sha256": "c1bf6a1ad453c00c14c7450dee6943520c3c1d58672a01a073032dcba2da876c", "writes": None},
+    "red-main.yml": {"sha256": "c212a13caf430487cec1414ee635044d8c52171ba60314ed209fec7e28d8a4b0", "writes": None},
     # read-only: D-36's trigger T2, a receipt stamped within 60 s of its deadline (register T-41)
     "stamp-margin.yml": {"sha256": "3d404f38929485c1f74cdb60755698ee91ba7b7f1a0b50154c4c7b104e1d56d8", "writes": None},
     # read-only: the weekly token-route refresh of Data/esios_prices.json still reaches main
     "token-route-freshness.yml": {"sha256": "01e54268a0709ea7ddf3c82eb3985443f6f30c91229b9af1bdb5ddbe4e44e16a", "writes": None},
+    # read-only: each recent receipt's Bitcoin block, against its prices' publication (register T-18)
+    "bitcoin-anchors.yml": {"sha256": "c33c751bc02d8566d4f4fbea6dfaae30f44efacdd712c6677f655af79247c608", "writes": None},
     # read-only: D-36's trigger T1, a write gap of 100 ms or more (register T-41)
     "write-gap.yml": {"sha256": "be34e6da2d6bdd5e381a931bafb34c92e27c09ad69665d94c672470897141ae7", "writes": None},
     # read-only: JP's dead-man ping reached its own healthchecks check (register T-53)

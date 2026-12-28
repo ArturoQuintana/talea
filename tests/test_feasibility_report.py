@@ -366,3 +366,84 @@ def test_a_bad_pnl_that_does_not_count_is_ignored(tmp_path, monkeypatch, capsys)
                          "settled_at": "2026-07-31T12:00:00+00:00", "pnl_eur": None}])
     assert fr.main(["--confirmatory-executable", "--as-of", AS_OF_LATE.isoformat()]) == 0
     assert "45 / 0 / 45" in capsys.readouterr().out
+
+
+# ---- a version that is not a version (T-57): the rule of compare_strategies.strategy_id
+
+BAD_VERSIONS = [None, "", " ", "1 ", 0, 1, False, []]
+
+
+def _with(tmp_path, name, change):
+    path = tmp_path / "es" / f"{name}.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    change(rows)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+@pytest.mark.parametrize("bad", BAD_VERSIONS)
+@pytest.mark.parametrize("name", ["ledger", "receipts"])
+def test_an_invalid_version_of_the_pair_is_refused_and_never_read_as_v1(tmp_path, monkeypatch, capsys, name, bad):
+    _conf_ledger(tmp_path, monkeypatch, 140)
+    _with(tmp_path, name, lambda rows: rows[60].update(strategy_version=bad))
+    _refused(capsys)
+
+
+def test_an_invalid_version_on_a_row_without_a_pnl_is_refused_too(tmp_path, monkeypatch, capsys):
+    _conf_ledger(tmp_path, monkeypatch, 140, extra=[{"target": "2026-12-10", "strategy": PERS, "strategy_version": ""}])
+    _refused(capsys)
+
+
+def test_a_missing_version_is_v1_and_rows_outside_the_look_do_not_refuse_it(tmp_path, monkeypatch, capsys):
+    """An invalid version settled after --as-of, or on another strategy or day,
+    is no row of this look; a version 2 receipt never lends its parameters."""
+    _conf_ledger(tmp_path, monkeypatch, 140)
+    argv = ["--confirmatory-executable", "--as-of", AS_OF_LATE.isoformat()]
+    assert fr.main(argv) == 0
+    clean = capsys.readouterr().out
+    late = (AS_OF_LATE + timedelta(days=1)).isoformat()
+    _with(tmp_path, "ledger", lambda rows: (rows[60].pop("strategy_version"), rows.extend([
+        {"target": "2026-12-20", "strategy": PERS, "strategy_version": 0, "settled_at": late, "pnl_eur": 1.0},
+        {"target": "2026-09-01", "strategy": "another", "strategy_version": None, "pnl_eur": 1.0}])))
+    _with(tmp_path, "receipts", lambda rows: (rows[60].pop("strategy_version"), rows.extend([
+        {"target": "2027-03-01", "strategy": PERS, "strategy_version": 0},
+        {"target": "2026-09-01", "strategy": "another", "strategy_version": None},
+        *(r | {"strategy_version": "2", "params": P | {"rt_eff": 0.5}} for r in rows[:])])))
+    assert fr.main(argv) == 0 and capsys.readouterr().out == clean
+
+
+def test_a_row_settled_exactly_at_as_of_counts(tmp_path, monkeypatch):
+    d = _conf_ledger(tmp_path, monkeypatch, 140)
+    last = fr.confirmatory_executable(AS_OF_LATE)["last_day"]
+    settled = next(r["settled_at"] for r in map(json.loads, (d / "ledger.jsonl").read_text().splitlines()) if r["target"] == last)
+    at = datetime.fromisoformat(settled)
+    assert fr.confirmatory_executable(at)["reached"]
+    assert not fr.confirmatory_executable(at - timedelta(seconds=1))["reached"]
+
+
+def test_each_version_has_the_oracle_of_its_own_battery(tmp_path, monkeypatch):
+    """Versions 1 and 2 on the same day at 1 MW and 2 MW: the oracle doubles."""
+    d = _market(tmp_path, monkeypatch, [([12, 13], [20, 21])])
+    for name, params in (("receipts", P | {"power_mw": 2.0}), ("ledger", None)):
+        r = json.loads((d / f"{name}.jsonl").read_text()) | {"strategy_version": "2"} | ({"params": params} if params else {})
+        with (d / f"{name}.jsonl").open("a") as f:
+            f.write(json.dumps(r) + "\n")
+    assert {n: round(t["oracle_feasible"], 2) for n, t in fr.market_report("xx").items()} == {"s": 131.15, "s@v2": 262.3}
+
+
+def test_a_buy_comes_before_a_sale_in_the_same_hour():
+    assert fr.dispatch([5], [5], {5: 10.0}, P) == (pytest.approx(8.5 - 10.0 - 0.5 * 1.85), 0.0)
+
+
+def test_the_market_table_has_a_line_per_version(tmp_path, monkeypatch, capsys):
+    """Each version has its own totals and its own battery; a row with no version is version 1."""
+    d = _market(tmp_path, monkeypatch, [([12, 13], [6, 7]), ([12, 13], [6, 7])])
+    for name in ("receipts", "ledger"):
+        path = d / f"{name}.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[0].pop("strategy_version")
+        rows[1]["strategy_version"] = "2"
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    report = fr.market_report("xx")
+    assert {name: t["days"] for name, t in report.items()} == {"s": 1, "s@v2": 1}
+    assert [t["continuous"] for t in report.values()] == [pytest.approx(-21.0)] * 2   # v2 starts empty
+    assert fr.main(["--market", "xx"]) == 0 and "\n  s@v2 " in capsys.readouterr().out

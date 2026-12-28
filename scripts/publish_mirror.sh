@@ -54,15 +54,17 @@ REPO="$(pwd -P)"
 # WOULD_REFUSE holds the gate's reason when, in observe mode, it would have
 # refused and the publish went on; the email that says how the publish ended
 # repeats it. STEP names what the publisher is doing, for a signal's email.
+# URGENT is what the operator must do at once: set by every refusal of the gate.
 WOULD_REFUSE=""
+URGENT=""
 STEP="the start"
 send_alert() {   # $1: the subject; the body on stdin
   ( cd -- "$REPO" && uv run --no-dev python -m talea alert --subject "$1" --body-file /dev/stdin ) \
     || echo "[mirror] the email could not be sent (see the line above); the journal is the only record"
 }
 common_lines() {
-  echo "The receipts are unaffected: the tick commits and pushes them before the publish."
-  echo "The details are in the server's journal: journalctl -u esios-tick."
+  echo "This changes nothing about the receipts."
+  echo "The server's journal has the details, and says whether the tick's own commit and push of the receipts succeeded (a run with nothing new makes none): journalctl -u esios-tick."
 }
 # THE ONE WAY A PUBLISH ENDS WITHOUT PUBLISHING (once the checkout is found):
 # the reason in the journal, the email, exit 1. In either mode.
@@ -71,6 +73,7 @@ fail() {   # $1: the reason (fixed words and integers); $2: the subject's end (d
   echo "[mirror] NOT published: $1"
   { echo "The public mirror was NOT published: nothing new was pushed to it by this publish."
     echo "Reason: $1."
+    [ -z "$URGENT" ] || echo "$URGENT"
     [ -z "$WOULD_REFUSE" ] || echo "Before that, the private-content gate would have refused this publish (observe mode): $WOULD_REFUSE."
     common_lines
   } | send_alert "talea mirror NOT published: ${2:-$1}"
@@ -157,14 +160,16 @@ mirror_is_its_own_repository() {   # $1: the folder ($MIRROR, or "." once inside
 mirror_is_its_own_repository "$MIRROR" \
   || fail "the mirror folder is not its own git repository (the journal says which question failed); nothing was built"
 
-# THE GATE'S MODE (register D-37). `observe`: the private-content check runs on
+# THE GATE'S MODE (register D-37). `enforce`, the mode in force: only a pass
+# publishes. `observe`, the mode it ran in from 2026-11-20: the check runs on
 # every publish, its result and elapsed time go to the journal, the operator is
 # emailed whenever it WOULD refuse, the publish goes on, and a second email says
-# how it ended. `enforce`: only a pass publishes. It ships in observe; enforce
-# is a one-line reviewed pull request (a reserved file) after days of observe
-# runs on real ticks with no would-refuse and a known runtime. Never read from
-# the environment or .env.
-GATE_MODE=observe
+# how it ended. Going back to observe is a reviewed pull request (reserved) with
+# this line, its tests, this file's pin and INFRA.md's text. Never read from the
+# environment or .env.
+# A run by hand without MIRROR_BASE publishes nothing: that is by design. The
+# next tick publishes, if its check passes.
+GATE_MODE=enforce
 GATE_TIMEOUT=600          # seconds; GNU timeout, then KILL 30 s later
 
 # A FAIL OF THE GATE. In enforce mode the publish ends (fail, exit 1). In
@@ -173,6 +178,7 @@ GATE_TIMEOUT=600          # seconds; GNU timeout, then KILL 30 s later
 gate_fails() {   # $1: the reason (fixed words and integers)
   if [ "$GATE_MODE" = enforce ]; then
     echo "[mirror] REFUSED by the private-content gate: $1"
+    URGENT="URGENT: the next run may publish the same content. To stop it, archive the public mirror on GitHub before then. The steps are in INFRA.md under AFTER A REFUSAL."
     fail "the private-content gate refused: $1" "the private-content gate refused"
   fi
   WOULD_REFUSE="$1"
@@ -222,8 +228,11 @@ fi
 # is exit 0 and nothing else: a finding (1), a check that cannot run (2), a
 # check that does not finish (124 from timeout, 137 after the KILL), uv or
 # timeout missing (127), any other exit, or no MIRROR_BASE, is a fail. The
-# receipts are already committed and pushed by then (the tick runs before this
-# script), so the gate can hold back a publish, never a receipt.
+# tick is done with its receipts by then (the journal says whether its commit and
+# its push succeeded), so the gate can hold back a publish, never a receipt.
+# A REFUSAL HOLDS BACK ONE PUBLISH. The tick's commit is in the next tick's base,
+# so private prices refused in a public market's own prices.json can pass, and be
+# published, at the next tick (register T-66). What to do: INFRA.md, AFTER A REFUSAL.
 STEP="the private-content check"
 if [ -z "${MIRROR_BASE:-}" ]; then
   gate_fails "no MIRROR_BASE, the trust anchor (a hand run, or a tick script without the gate)"

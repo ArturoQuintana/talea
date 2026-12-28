@@ -260,6 +260,7 @@ def test_the_real_scheduled_workflows_are_read_with_the_approved_thresholds():
                      "main-push-provenance.yml": 22, "mirror-freshness.yml": 34, "receipt-push-times.yml": 40, "red-main.yml": 40,
                      "stamp-margin.yml": 40, "token-route-freshness.yml": 40, "write-gap.yml": 40,
                      "hc-routing-jp.yml": 40, "hc-routing-ercot.yml": 40,
+                     "bitcoin-anchors.yml": 40,
                      "verify.yml (on ArturoQuintana/talea)": 40}
     assert "ci.yml" not in got
 

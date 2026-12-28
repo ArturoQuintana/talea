@@ -501,12 +501,12 @@ def test_cli_rejects_one_strategy_or_an_unknown_market(monkeypatch, tmp_path):
             cs.main(argv)
 
 
-# ---- Amendment 2: a covered comparison decides nothing yet ------------------
+# ---- Amendment 2: a covered comparison decides nothing without its check ---------
 
 NEW = "battery-2h2h-gbm"                    # a made-up name, registered after ratification
 EIGHT = ("es", "de", "gb", "ercot", "it", "pt", "fr", "jp")
 FOUR = (PERS, CLIM, RANK, WEEK)
-HELD = "WITHHELD: check not computed (not built)"
+HELD = "WITHHELD: check not computed (not run here)"
 VERDICT_WORDS = ("SIGNIFICANT", "BAR MET", "DOMINATED")
 
 
@@ -542,7 +542,8 @@ def test_a_covered_r1_winner_is_withheld_and_no_verdict_word_is_printed(monkeypa
     _cli(monkeypatch, tmp_path, {"de": head_to_head(NEW, PERS, 30, 0)}, markets=["de"])
     assert cs.main(["--decision-look"]) == 0
     out = capsys.readouterr().out
-    assert f"vs 0.004167 -> {HELD}" in out and f"R1 gbm: {HELD}" in out
+    held = "WITHHELD: check not computed (the market's prices or receipts cannot be read)"
+    assert f"vs 0.004167 -> {held}" in out and f"R1 gbm: {held}" in out
     assert not [w for w in VERDICT_WORDS if w in out], out
     assert cs.main([]) == 0                      # between looks: counts, as before
     out = capsys.readouterr().out
@@ -678,7 +679,7 @@ def test_an_invalid_version_stops_before_any_market_is_shown(monkeypatch, tmp_pa
         _cli(monkeypatch, tmp_path, {"de": broken}, markets=["de"])
     assert cs.main(argv) == 2
     out = capsys.readouterr().out
-    assert out.startswith("NO VERDICT: ") and "strategy_version" in out and len(out.splitlines()) == 1
+    assert out == "NO VERDICT: a row has an invalid strategy_version. Stop and tell the operator.\n"
 
 
 def test_an_invalid_version_on_a_row_without_a_pnl_stops_it_too(monkeypatch, tmp_path, capsys):
@@ -799,3 +800,539 @@ def test_the_reviewed_set_of_versions_registered_again_is_what_main_shows(tmp_pa
     assert history[0] == cs.AT_RATIFICATION
     assert _back_again(history, cs.AT_RATIFICATION) == cs.REREGISTERED, (
         "REREGISTERED must hold exactly what left the panel after the ratification and came back")
+
+
+# ---- Amendment 2: the executable check --------------------------------------------
+# A made-up market on disk: 50 all day, 10 at 02 and 03, 9 at 04 and 05, 100 at 06
+# and 07, 9 at 12 and 13, 90 at 20 and 21; the whole day drifts by up to 6. RUNS buys at night and sells in the morning. PAPER
+# buys at midday and sells THAT morning: it books about the same, and a battery
+# that starts empty sells nothing.
+
+RUNS, PAPER, POOR = ([2, 3], [6, 7]), ([12, 13], [6, 7]), ([0, 1], [20, 21])
+PARAMS = {"power_mw": 1.0, "rt_eff": 0.85, "fee_eur_mwh": 0.5}
+
+
+def tape(i):
+    """Day i's 24 prices."""
+    return [{2: 10.0, 3: 10.0, 4: 9.0, 5: 9.0, 6: 100.0, 7: 100.0, 12: 9.0, 13: 9.0, 20: 90.0, 21: 90.0}.get(h, 50.0)
+            + i % 7 for h in range(24)]
+
+
+def by_the_clauses(buy, sell, prices, params):
+    """Clause 4 written a second time, from the words: an empty battery that
+    holds one power-hour per buy, hours in order, buys first on equal hours."""
+    stored, money = 0, 0.0
+    for h in range(24):
+        for _ in range(buy.count(h)):
+            if stored < len(buy):
+                stored += 1
+                money -= (prices[h] + params["fee_eur_mwh"]) * params["power_mw"]
+        for _ in range(sell.count(h)):
+            if stored:
+                stored -= 1
+                money += (prices[h] - params["fee_eur_mwh"]) * params["power_mw"] * params["rt_eff"]
+    return money
+
+
+class Disk:
+    """Data/<slug>/ as the ledger writes it, for strategies with fixed hours."""
+    def __init__(self, tmp_path, slug, plans, days=60, settled=AFTER, tape=tape):
+        self.dir, self.prices, self.receipts, self.ledger = tmp_path / slug, {}, [], []
+        self.dir.mkdir()
+        for i in range(days):
+            t, p = day(i), tape(i)
+            self.prices.update({f"{t}T{h:02d}": x for h, x in enumerate(p)})
+            for name, plan in plans.items():
+                name, version = name if isinstance(name, tuple) else (name.partition("@v")[::2])
+                buy, sell = plan(i) if callable(plan) else plan
+                booked = round(0.85 * sum(p[h] for h in sell) - sum(p[h] for h in buy) - 0.5 * (2 + 1.7), 2)
+                key = {"target": t, "strategy": name, "strategy_version": version or "1",
+                       "buy_hours": buy, "sell_hours": sell}
+                self.receipts.append({**key, "params": dict(PARAMS)})
+                self.ledger.append({**key, "buy_prices": [p[h] for h in buy], "sell_prices": [p[h] for h in sell],
+                                    "pnl_eur": booked, "oracle_pnl_eur": 200.0, "settled_at": settled})
+
+    def write(self):
+        (self.dir / "prices.json").write_text(json.dumps([{"ts": t, "price": x} for t, x in self.prices.items()]))
+        for f in ("receipts", "ledger"):
+            (self.dir / f"{f}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in getattr(self, f)))
+
+    def cli(self, monkeypatch, capsys, *argv):
+        """What the month-end review runs, on this market's files."""
+        self.write()
+        _cli(monkeypatch, self.dir.parent, {}, markets=[self.dir.name])
+        assert cs.main(["--decision-look", *argv]) == 0
+        return capsys.readouterr().out
+
+    def look(self, **k):
+        self.write()
+        book = cs.feasibility_report.DayBook(self.dir, self.ledger)
+        return cs.market_look(self.dir.name, self.ledger, cal_valid(), book=book, **k)
+
+
+def text(look):
+    return "\n".join(cs.render_decision(look["market"], look, None))
+
+
+def test_a_win_on_paper_only_is_withheld_and_a_win_that_runs_decides(tmp_path):
+    paper = Disk(tmp_path, "de", {PERS: POOR, NEW: PAPER}).look()
+    c = comp(paper, "R1", NEW, PERS)
+    assert c["significant"] and not c["decides"] and c["check"]["status"] == "FAIL"
+    assert paper["r1"][NEW] == "WITHHELD: executable check failed"
+    assert not [w for w in VERDICT_WORDS if w in text(paper)], text(paper)
+    assert "withheld for its pooled capture" not in text(paper), "its booked result is known"
+    k = c["check"]
+    assert c["threshold"] < cs.LOOK_ALPHA and k["total_a"] < 0 < k["total_b"]
+    assert (f"executable check: FAIL (n=60, 0W-0T-60L, p_eff=1.000000 vs {c['threshold']:.6f}; "
+            f"totals {k['total_a']:.2f} vs {k['total_b']:.2f})") in text(paper)
+    runs = Disk(tmp_path, "gb", {PERS: POOR, NEW: RUNS}).look()
+    assert runs["r1"][NEW] == "BAR MET" and "executable check: PASS (n=60, 60W-0T-0L" in text(runs)
+
+
+def test_an_uncovered_result_is_shown_beside_the_decision_and_never_binds(tmp_path):
+    disk = Disk(tmp_path, "de", {PERS: POOR, RANK: PAPER})
+    look = disk.look()
+    assert look["r1"][RANK] == "BAR MET" and comp(look, "R1", RANK, PERS)["check"]["status"] == "FAIL"
+    assert "SIGNIFICANT\n       executable result, for information only: FAIL (n=60" in text(look)
+    disk.receipts.pop()                                 # and when it cannot be computed
+    look = disk.look()
+    assert look["r1"][RANK] == "BAR MET"
+    assert "for information only: not computed (2027-01-29: 0 receipts for one strategy)" in text(look)
+
+
+def test_dispatch_agrees_with_a_second_reading_of_the_clauses(tmp_path):
+    """Hand-worked in test_feasibility_report.py; here against 300 random days."""
+    import random
+    rng = random.Random(57)
+    for _ in range(300):
+        prices = [rng.uniform(-60, 200) for _ in range(24)]
+        hours = rng.sample(range(24), 4)
+        buy, sell = hours[:2], hours[2:]
+        params = {"power_mw": rng.choice([1.0, 0.7]), "rt_eff": rng.choice([0.85, 0.9]), "fee_eur_mwh": 0.5}
+        ours = cs.feasibility_report.dispatch(buy, sell, dict(enumerate(prices)), params)[0]
+        assert ours == pytest.approx(by_the_clauses(buy, sell, prices, params), abs=1e-9)
+
+
+# ---- the pass rule's edges, on values handed to it
+
+class Values:
+    """A stand-in for DayBook: A's and B's executable P&L, day by day."""
+    def __init__(self, a, b):
+        self.of = {"a": a, "b": b}
+
+    def executable(self, target, strategy, version):
+        return self.of[strategy][int(target)]
+
+
+def check(a, b, *, rule="R1", threshold=0.05 / 12, cal=None):
+    c = {"a": "a", "b": "b", "id_a": ("a", "1"), "id_b": ("b", "1"), "days": [str(i) for i in range(len(a))], "rule": rule, "threshold": threshold}
+    return cs.executable_check(c, Values(a, b), cal or cal_valid())
+
+
+def test_30_executable_non_tied_days_are_needed_whatever_was_booked():
+    assert check([1.0] * 30 + [0.0] * 40, [0.0] * 70)["status"] == "PASS"
+    short = check([1.0] * 29 + [0.0] * 41, [0.0] * 70)
+    assert (short["status"], short["n"], short["ties"]) == ("FAIL", 29, 41)
+
+
+def test_the_threshold_is_the_comparisons_own_and_is_met_by_an_equal_p():
+    a, b = [1.0] * 24 + [0.0] * 6, [0.0] * 24 + [1.0] * 6
+    p = cs.sign_test_p(24, 30)
+    assert check(a, b, threshold=p)["status"] == "PASS"
+    assert check(a, b, threshold=p * (1 - 1e-12))["status"] == "FAIL"
+    hard = cal_valid({30: surv(30, {24: 0.5})})         # the frozen table can only harden it
+    assert check(a, b, threshold=p, cal=hard)["status"] == "FAIL"
+
+
+def test_the_total_binds_r1_only_and_is_not_rounded():
+    a, b = [1.0] * 40 + [0.0], [0.0] * 40 + [40.0]
+    assert check(a, b)["status"] == "PASS"                                # equal totals pass
+    b[-1] += 1e-9
+    assert check(a, b)["status"] == "FAIL" and check(a, b, rule="R7")["status"] == "PASS"
+
+
+def test_the_totals_are_summed_exactly():
+    """B's total is above A's by 2**-53 + 2**-107, which a running sum loses."""
+    a, b = [1.0] * 40 + [-39.0, 0.0, 0.0], [0.0] * 40 + [1.0, 2 ** -53, 2 ** -107]
+    k = check(a, b)
+    assert (k["wins"], k["losses"], k["ties"], k["status"]) == (40, 1, 2, "FAIL")
+    assert check(a, b, rule="R7")["status"] == "PASS"
+
+
+def test_totals_too_large_to_add_are_not_computed():
+    k = check([-1e307] * 40, [-1.1e307] * 40)
+    assert (k["status"], k["why"]) == ("NOT COMPUTED", "check not computed (a total is too large)")
+
+
+def test_a_cent_is_a_win_and_less_than_half_a_cent_is_a_tie():
+    k = check([0.01] * 30 + [0.004] * 5, [0.0] * 30 + [0.0] * 5)
+    assert (k["wins"], k["ties"], k["status"]) == (30, 5, "PASS")
+    k = check([0.006] * 30 + [1.00] * 2, [0.0] * 30 + [1.01] * 2)       # rounded to cents first; a cent less is a loss
+    assert (k["wins"], k["ties"], k["losses"]) == (30, 0, 2)
+
+
+def test_a_booked_nan_is_neither_a_win_nor_a_loss_nor_a_tie():
+    """As before Amendment 2: the day is shared and counts for nothing."""
+    c = cs.pair([row(day(0), NEW, float("nan")), row(day(0), PERS, 1.0),
+                 row(day(1), NEW, 1.0), row(day(1), PERS, 1.0)], NEW, PERS)
+    assert (c["wins"], c["ties"], c["losses"], c["shared"]) == (0, 1, 0, 2)
+
+
+def test_a_day_that_ties_on_paper_can_be_won_on_the_battery(tmp_path):
+    """Clause 3: booked ties are in the check's days. On the last ten days both
+    book the same to the cent, and only one of the two schedules runs."""
+    disk = Disk(tmp_path, "de", {PERS: lambda i: POOR if i < 30 else PAPER,
+                                 NEW: lambda i: RUNS if i < 30 else ([4, 5], [6, 7])}, days=40)
+    c = comp(disk.look(), "R1", NEW, PERS)
+    assert (c["n"], c["ties"]) == (30, 10) and (c["check"]["n"], c["check"]["ties"]) == (40, 0)
+
+
+def test_the_days_value_is_not_rounded_to_cents(tmp_path):
+    """On the last ten days the two schedules' P&L is 148.154 and 148.146: booked,
+    both are 148.15; on the battery the first wins by 0.008, a cent under rule A."""
+    def tape(i):
+        return [{2: 9.996, 3: 10.0, 4: 10.004, 5: 10.0, 6: 100.0, 7: 100.0}.get(h, 50.0) for h in range(24)]
+    disk = Disk(tmp_path, "de", {PERS: lambda i: POOR if i < 30 else ([4, 5], [6, 7]), NEW: RUNS}, days=40, tape=tape)
+    c = comp(disk.look(), "R1", NEW, PERS)
+    assert (c["n"], c["ties"], c["check"]["wins"], c["check"]["ties"]) == (30, 10, 40, 0)
+    disk.ledger[-1]["pnl_eur"] = 148.158                # NEW's: 0.004 from the exact value, 0.008 from the booked one
+    assert "the booked P&L does not re-derive" in comp(disk.look(), "R1", NEW, PERS)["withheld"]
+
+
+def test_a_day_on_which_only_one_side_has_a_row_is_not_asked_about(tmp_path):
+    disk = Disk(tmp_path, "de", {PERS: POOR, NEW: RUNS})
+    disk.ledger.pop()                                   # NEW's last row
+    c = comp(disk.look(), "R1", NEW, PERS)
+    assert (c["shared"], c["check"]["n"], c["decides"]) == (59, 59, True)
+
+
+def test_a_name_that_looks_like_a_version_keeps_its_own_receipts(tmp_path, monkeypatch, capsys):
+    """Codex's case: a strategy NAMED `...weekly@v1` was judged on weekly's
+    receipts. And two identities never share one printed name."""
+    disk = Disk(tmp_path, "de", {PERS: POOR, WEEK: RUNS, (f"{WEEK}@v1", "1"): PAPER})
+    out = disk.cli(monkeypatch, capsys)
+    assert "R1 weekly: BAR MET" in out and "R1 weekly@v1@v1: WITHHELD: executable check failed" in out
+    ids = [("s", "1"), ("s", "2"), ("s@v2", "1"), ("s@v2", "2"), ("s@v1", "1")]
+    assert len({cs.strategy_id({"strategy": n, "strategy_version": v}) for n, v in ids}) == len(ids)
+    with pytest.raises(ValueError):
+        cs.strategy_id({"strategy": "s", "strategy_version": "2@v1"})
+
+
+# ---- a covered R1 needs every shared day's oracle (the pooled condition)
+
+NO_ORACLE = "WITHHELD: pooled capture not computed (a shared day has no usable oracle)"
+
+
+@pytest.mark.parametrize("oracle", [None, float("nan"), float("inf"), "absent"])
+@pytest.mark.parametrize("victim", [PERS, NEW])
+def test_a_covered_r1_does_not_decide_on_a_shortened_pooled_window(tmp_path, monkeypatch, capsys, oracle, victim):
+    """Codex's case: the challenger wins 30 of 31 days, and all 31 on the battery,
+    but its booked total is lower; the day that makes it so has no oracle."""
+    disk = Disk(tmp_path, "de", {PERS: lambda i: RUNS if i < 30 else PAPER,
+                                 NEW: lambda i: ([4, 5], [6, 7]) if i < 30 else POOR}, days=31)
+    assert "R1 gbm: sign test met, pooled capture below the primary's: bar not met" in disk.cli(monkeypatch, capsys)
+    r = next(r for r in reversed(disk.ledger) if r["strategy"] == victim)
+    r.update(oracle_pnl_eur=oracle)
+    if oracle == "absent":
+        del r["oracle_pnl_eur"]
+    out = disk.cli(monkeypatch, capsys)
+    assert f"R1 gbm: {NO_ORACLE} (pooled capture n/a vs n/a)" in out and "BAR MET" not in out
+
+
+NOT_FINITE = "WITHHELD: pooled capture not computed (a pooled total or the capture is not a finite number)"
+
+
+@pytest.mark.parametrize("name, oracle, pnl", [
+    ("both oracles", {PERS: 1e307, NEW: 1e307}, {}), ("the primary's oracle", {PERS: 1e307}, {}),
+    ("the shadow's oracle", {NEW: 1e307}, {}), ("the oracles below zero", {PERS: -1e307, NEW: -1e307}, {}),
+    ("the capture", {PERS: 1e-320, NEW: 1e-320}, {}), ("no oracle at all to divide by", {PERS: 0.0, NEW: 0.0}, {}),
+    ("the shadow's P&L", {}, {NEW: 1e307}), ("the primary's P&L", {}, {PERS: -1e307})])
+def test_a_covered_r1_does_not_decide_on_a_pooled_total_that_is_not_finite(tmp_path, name, oracle, pnl):
+    """Codex's second case: oracles of 1e307 a day add up to infinity, both
+    captures come out as 0.0%, and equal captures meet the bar. A booked P&L of
+    that size does not re-derive either; the pooled total is what is said."""
+    plans = {PERS: lambda i: RUNS if i < 30 else PAPER, NEW: lambda i: ([4, 5], [6, 7]) if i < 30 else POOR}
+    disk = Disk(tmp_path, "de", plans, days=31)
+    for r in disk.ledger:
+        r["oracle_pnl_eur"] = oracle.get(r["strategy"], r["oracle_pnl_eur"])
+        r["pnl_eur"] = pnl.get(r["strategy"], r["pnl_eur"])
+    look = disk.look()
+    assert look["r1"] == {NEW: NOT_FINITE} and look["r1_booked"] == []
+    out = text(look)
+    assert f"R1 gbm: {NOT_FINITE} (pooled capture n/a vs n/a)" in out and "BAR MET" not in out
+    assert UNKNOWN.replace("other", "gbm", 1) in out.splitlines()
+
+
+def test_an_uncovered_r1_with_such_a_total_is_as_it_was(tmp_path):
+    disk = Disk(tmp_path, "de", {PERS: RUNS, RANK: ([4, 5], [6, 7])}, days=31)
+    for r in disk.ledger:
+        r["oracle_pnl_eur"] = 1e307
+    assert disk.look()["r1"][RANK] == "BAR MET"         # main's behaviour, kept to the letter
+
+
+def test_two_strategies_never_print_the_same(tmp_path):
+    """Also in the list that the operator chooses from. Today's names keep their form."""
+    assert [cs.short(n) for n in (PERS, CLIM, RANK, WEEK, NEW, "battery-2h2h-gbm@v2")] == [
+        "persistence", "climatology", "rankblend", "weekly", "gbm", "gbm@v2"]
+    names = ["weekly", WEEK, "=weekly", "battery-2h2h-=weekly", "battery-2h2h-battery-2h2h-weekly", "battery-2h2h-",
+             "battery-2h2h-battery-2h2h-=weekly", "=battery-2h2h-weekly", "battery-2h2h", "week-battery-2h2h-ly", ""]
+    assert len({cs.short(n) for n in names}) == len(names) and all(cs.short(n) for n in names)
+    out = text(Disk(tmp_path, "it", {PERS: POOR, "gbm": RUNS, NEW: RUNS}).look())
+    assert "The operator may choose among: gbm, =gbm." in out or "The operator may choose among: =gbm, gbm." in out
+    assert "  R1 gbm: BAR MET" in out and "  R1 =gbm: BAR MET" in out
+
+
+def test_an_uncovered_r1_keeps_its_pooled_window_as_it_was(tmp_path):
+    disk = Disk(tmp_path, "de", {PERS: lambda i: RUNS if i < 30 else PAPER,
+                                 RANK: lambda i: ([4, 5], [6, 7]) if i < 30 else POOR}, days=31)
+    del disk.ledger[-1]["oracle_pnl_eur"]
+    assert disk.look()["r1"][RANK] == "BAR MET"         # main's behaviour, kept to the letter
+
+
+UNKNOWN = ("  NOTE: other is withheld for its pooled capture, so its booked result is not known. "
+           "Look at its row before acting on this look.")
+
+
+@pytest.mark.parametrize("plans, winners, note", [
+    ({}, [], None),
+    ({NEW: RUNS}, [NEW], None),                                                  # still promoted, beside the note
+    ({NEW: RUNS, "battery-2h2h-third": RUNS}, [NEW, "battery-2h2h-third"],
+     "The operator may choose among: gbm, third."),
+    ({RANK: RUNS, WEEK: RUNS}, [RANK, WEEK], "The rules do not say which is promoted"),
+])
+def test_a_shadow_without_an_oracle_is_told_and_leaves_the_others_alone(tmp_path, plans, winners, note):
+    """Clauses 1, 7 and 8: only a shadow that MEETS booked R1 counts among several,
+    and whether this one does is not known."""
+    other = "battery-2h2h-other"
+    disk = Disk(tmp_path, "de", {PERS: POOR, **plans, other: RUNS})
+    assert "withheld for its pooled capture" not in text(disk.look())
+    del disk.ledger[-1]["oracle_pnl_eur"]
+    look = disk.look()
+    out = text(look)
+    assert look["r1"] == {other: NO_ORACLE, **{w: "BAR MET" for w in winners}} and look["r1_booked"] == sorted(winners)
+    assert out.splitlines().count(UNKNOWN) == 1
+    assert note in out if note else "more than one shadow" not in out
+
+
+def test_every_shadow_without_an_oracle_is_named(tmp_path):
+    other = "battery-2h2h-other"
+    disk = Disk(tmp_path, "de", {PERS: POOR, NEW: RUNS, other: RUNS})
+    del disk.ledger[-1]["oracle_pnl_eur"], disk.ledger[-2]["oracle_pnl_eur"]
+    look = disk.look()
+    assert look["r1"] == {NEW: NO_ORACLE, other: NO_ORACLE} and look["r1_booked"] == []
+    assert [l for l in text(look).splitlines() if "NOTE" in l] == [UNKNOWN.replace("other", "gbm", 1), UNKNOWN]
+
+
+def test_an_oracle_gap_binds_only_a_covered_r1_and_only_on_a_shared_day(tmp_path):
+    disk = Disk(tmp_path, "de", {PERS: RUNS, NEW: RUNS, CLIM: POOR}, days=90)
+    for r in disk.ledger[-3:]:
+        del r["oracle_pnl_eur"]
+    assert disk.look()["r7"][CLIM] == "DOMINATED"       # with NEW's covered R7 as the witness
+    disk = Disk(tmp_path, "gb", {PERS: POOR, NEW: RUNS})
+    disk.ledger.pop()                                   # NEW has no row on the last day
+    del disk.ledger[-1]["oracle_pnl_eur"]               # PERS's row of that day
+    assert disk.look()["r1"][NEW] == "BAR MET"
+
+
+# ---- what cannot be computed
+
+def _swap(row, a, b):
+    row[a], row[b] = row[b], row[a]
+
+
+def _overflow(d):
+    """Books a finite P&L; from an empty battery the first sell does not happen,
+    and what is left is past the largest float."""
+    at = {5: -1e308, 12: -0.6e308, 13: -0.6e308, 14: 1e308}
+    d.prices.update({f"2027-01-29T{h:02d}": p for h, p in at.items()})
+    hours = {"buy_hours": [12, 13], "sell_hours": [5, 14]}
+    d.receipts[-1].update(hours)
+    d.ledger[-1].update(hours, buy_prices=[at[12], at[13]], sell_prices=[at[5], at[14]], pnl_eur=1.2e308)
+
+
+BROKEN = {   # what is done to the made-up market -> the reason
+    "receipt missing": (lambda d: d.receipts.pop(), "0 receipts for one strategy"),
+    "receipt twice": (lambda d: d.receipts.append(dict(d.receipts[-1])), "2 receipts for one strategy"),
+    "ledger row twice": (lambda d: d.ledger.append(dict(d.ledger[-1])), "2 ledger rows for one strategy"),
+    "other hours": (lambda d: d.receipts[-1].update(buy_hours=[3, 2]), "the ledger's hours are not the receipt's"),
+    "other sell hours": (lambda d: d.receipts[-1].update(sell_hours=[7, 6]), "the ledger's hours are not the receipt's"),
+    "hours null": (lambda d: (d.receipts[-1].update(buy_hours=None), d.ledger[-1].update(buy_hours=None)),
+                   "the receipt or the ledger row is malformed"),
+    "no parameters": (lambda d: d.receipts[-1].pop("params"), "the receipt or the ledger row is malformed"),
+    "parameter null": (lambda d: d.receipts[-1]["params"].update(rt_eff=None), "a parameter is not a number"),
+    "fee null": (lambda d: d.receipts[-1]["params"].update(fee_eur_mwh=None), "a parameter is not a number"),
+    "parameter true": (lambda d: d.receipts[-1]["params"].update(power_mw=True), "a parameter is not a number"),
+    "parameter too large for a float": (lambda d: d.receipts[-1]["params"].update(power_mw=10 ** 400), "a parameter is not a number"),
+    "parameters whose product is too large": (lambda d: d.receipts[-1]["params"].update(power_mw=10 ** 300, fee_eur_mwh=10 ** 300),
+                                              "the receipt or the ledger row is malformed"),
+    "result past the largest float": (_overflow, "the result is not a finite number"),
+    "price missing": (lambda d: d.prices.pop("2027-01-29T06"), "a chosen hour has no usable stored price"),
+    "price not a number": (lambda d: d.prices.update({"2027-01-29T06": "777.77"}), "a chosen hour has no usable stored price"),
+    "price NaN": (lambda d: d.prices.update({"2027-01-29T06": float("nan")}), "a chosen hour has no usable stored price"),
+    "price revised": (lambda d: d.prices.update({"2027-01-29T06": 777.77}), "the ledger's prices are not the stored ones"),
+    "price revised by a hundredth of a cent": (lambda d: d.prices.update({"2027-01-29T06": tape(59)[6] + 0.0001}),
+                                               "the ledger's prices are not the stored ones"),
+    "price recorded in the other leg": (lambda d: d.ledger[-1]["buy_prices"].append(d.ledger[-1]["sell_prices"].pop(0)),
+                                        "the ledger's prices are not the stored ones"),
+    "recorded price true": (lambda d: (d.prices.update({"2027-01-29T06": 1.0}), d.ledger[-1]["sell_prices"].__setitem__(0, True)),
+                            "the ledger's prices are not the stored ones"),
+    "revisions that offset": (lambda d: d.prices.update({"2027-01-29T06": 101.0, "2027-01-29T07": 107.0}),
+                              "the ledger's prices are not the stored ones"),
+    "prices not recorded": (lambda d: d.ledger[-1].update(sell_prices=[]), "the ledger's prices are not the stored ones"),
+    "booked P&L off by a cent": (lambda d: d.ledger[-1].update(pnl_eur=round(d.ledger[-1]["pnl_eur"] + 0.01, 2)),
+                                 "the booked P&L does not re-derive"),
+}
+
+
+@pytest.mark.parametrize("what", sorted(BROKEN))
+def test_what_cannot_be_trusted_is_not_computed_and_shows_no_price(tmp_path, monkeypatch, capsys, what):
+    disk = Disk(tmp_path, "de", {PERS: POOR, NEW: RUNS, RANK: RUNS})
+    clean = text(disk.look())
+    disk.receipts.append(disk.receipts.pop(-2)); disk.ledger.append(disk.ledger.pop(-2))   # NEW's row last
+    change, reason = BROKEN[what]
+    change(disk)
+    look = disk.look()
+    said = f"check not computed (2027-01-29: {reason})"
+    assert comp(look, "R1", NEW, PERS)["withheld"] == said and look["r1"][NEW] == f"WITHHELD: {said}"
+    assert look["r1"][RANK] == "BAR MET"
+    _cli(monkeypatch, tmp_path, {}, markets=["de"])
+    assert cs.main(["--decision-look"]) == 0
+    out = capsys.readouterr().out
+    assert said in out and "777.77" not in out
+    if "price" not in what:                     # RANK trades the same hours, so a bad price is its too
+        rank = [l for l in clean.splitlines() if "R1 rankblend beats persistence" in l]
+        assert rank and all(l in out for l in rank)
+
+
+def test_damage_elsewhere_changes_nothing(tmp_path):
+    disk = Disk(tmp_path, "de", {PERS: POOR, NEW: RUNS})
+    clean = text(disk.look())
+    disk.prices.update({"2027-01-29T15": "broken", "2020-01-01T06": None, "nonsense": {}})
+    disk.receipts.append({"target": "2027-01-29", "strategy": "another", "strategy_version": None})
+    disk.receipts.append({"target": "2030-01-01", "strategy": NEW})
+    disk.receipts += [{"strategy": "unrelated"}, {"target": ["2027-01-29"], "strategy": NEW}, "not a row", None]
+    disk.prices["2027-01-29T06:00:00+01:00"] = disk.prices.pop("2027-01-29T06")          # an hour, however it is written
+    assert text(disk.look()) == clean
+    stored = json.loads((disk.dir / "prices.json").read_text())
+    (disk.dir / "prices.json").write_text(json.dumps([*stored, "not a price", None]))
+    book = cs.feasibility_report.DayBook(disk.dir, disk.ledger)
+    assert text(cs.market_look("de", disk.ledger, cal_valid(), book=book)) == clean
+
+
+def test_a_replay_reads_no_row_settled_after_its_instant(tmp_path, monkeypatch, capsys):
+    """Both readers' case: a second row for one of the days, settled later (its
+    version may even be invalid), turned the replayed BAR MET into WITHHELD."""
+    disk = Disk(tmp_path, "de", {PERS: POOR, NEW: RUNS})
+    argv = ["--as-of", AFTER]
+    first = disk.cli(monkeypatch, capsys, *argv)
+    assert "R1 gbm: BAR MET" in first
+    later = {**disk.ledger[-1], "settled_at": "2027-03-01T00:00:00+00:00"}
+    disk.ledger += [later, {**later, "strategy_version": None}]
+    assert disk.cli(monkeypatch, capsys, *argv) == first
+    disk.ledger.pop()
+    assert "2 ledger rows for one strategy" in disk.cli(monkeypatch, capsys)
+
+
+@pytest.mark.parametrize("bad", [None, "", " ", 0, False])
+def test_a_receipt_with_an_invalid_version_is_not_read_as_v1(tmp_path, bad):
+    """The ledger's own invalid versions stop the whole run; a receipt's would
+    otherwise stand in for version 1's."""
+    disk = Disk(tmp_path, "de", {PERS: POOR, NEW: RUNS})
+    next(r for r in disk.receipts if r["strategy"] == PERS).update(strategy_version=bad)
+    assert disk.look()["r1"] == {
+        NEW: f"WITHHELD: check not computed ({disk.receipts[0]['target']}: the receipt or the ledger row is malformed)"}
+
+
+@pytest.mark.parametrize("damaged", ["{not json", "[" * 100_000, "5"], ids=["not json", "nested too deep", "a number"])
+def test_files_that_cannot_be_read_withhold_only_what_is_covered(tmp_path, damaged):
+    disk = Disk(tmp_path, "de", {PERS: POOR, NEW: RUNS, RANK: RUNS})
+    disk.look()
+    (disk.dir / "prices.json").write_text(damaged)
+    book = cs.feasibility_report.DayBook(disk.dir, disk.ledger)
+    look = cs.market_look("de", disk.ledger, cal_valid(), book=book)
+    assert look["r1"] == {NEW: "WITHHELD: check not computed (the market's prices or receipts cannot be read)",
+                          RANK: "BAR MET"}
+
+
+# ---- the check inside a look
+
+def test_the_check_reads_the_days_of_the_look_and_no_others(tmp_path):
+    """Rows settled before the amendment, or after --as-of, are not checked:
+    they are broken here, and nothing notices."""
+    disk = Disk(tmp_path, "de", {PERS: POOR, NEW: RUNS}, days=40)
+    late = "2027-03-01T00:00:00+00:00"
+    for r in disk.ledger[:8]:
+        r.update(settled_at=BEFORE, sell_prices=[])
+    for r in disk.ledger[-4:]:
+        r.update(settled_at=late, sell_prices=[])
+    as_of = datetime(2027, 2, 1, tzinfo=timezone.utc)
+    look = disk.look(as_of=as_of)
+    c = comp(look, "R1", NEW, PERS)
+    assert c["days"] == [day(i) for i in range(4, 38)] and look["r1"][NEW] == "BAR MET"
+    assert comp(disk.look(), "R1", NEW, PERS)["withheld"]        # later, those days are in
+
+
+def test_a_withheld_comparison_is_looked_at_again_and_can_pass_later(tmp_path):
+    """Clause 7: the same comparison, withheld at one look, decides at the next."""
+    disk = Disk(tmp_path, "de", {PERS: POOR, NEW: lambda i: PAPER if i < 12 else RUNS})
+    for r in disk.ledger:
+        r["settled_at"] = f"{r['target']}T00:00:00+00:00"
+    first = disk.look(as_of=datetime.fromisoformat(f"{day(35)}T12:00:00+00:00"))
+    c = comp(first, "R1", NEW, PERS)
+    assert c["significant"] and (c["check"]["wins"], c["check"]["losses"]) == (24, 12)
+    assert first["r1"][NEW] == "WITHHELD: executable check failed"
+    assert disk.look()["r1"][NEW] == "BAR MET"
+
+
+@pytest.mark.parametrize("plans, victim, want", [
+    ({PERS: RUNS, NEW: RUNS, CLIM: POOR}, CLIM, "DOMINATED"),
+    ({PERS: RUNS, NEW: PAPER, CLIM: POOR}, CLIM, "WITHHELD: executable check failed"),        # the witness fails
+    ({PERS: RUNS, NEW: PAPER, WEEK: RUNS, CLIM: POOR}, CLIM, "DOMINATED"),                    # another one stands
+    ({PERS: PAPER, RANK: RUNS, NEW: POOR}, NEW, "WITHHELD: executable check failed"),         # the primary's side fails
+])
+def test_r7_with_the_check(tmp_path, plans, victim, want):
+    assert Disk(tmp_path, "de", plans, days=90).look()["r7"][victim] == want
+
+
+@pytest.mark.parametrize("a, b, note", [
+    (RUNS, RUNS, "The operator may choose among: gbm, other."),
+    (PAPER, RUNS, "The operator may choose among: other."),
+    (PAPER, PAPER, "None satisfies every applicable check, so none is promoted."),
+])
+def test_two_booked_winners_and_the_check(tmp_path, a, b, note):
+    look = Disk(tmp_path, "de", {PERS: POOR, NEW: a, "battery-2h2h-other": b}).look()
+    assert look["r1_booked"] == [NEW, "battery-2h2h-other"] and note in text(look)
+
+
+def test_the_check_never_moves_the_family(tmp_path):
+    plans = {PERS: POOR, NEW: PAPER, RANK: RUNS, WEEK: PAPER}
+    disk = Disk(tmp_path, "de", plans)
+    on = disk.look()
+    off = cs.market_look("de", disk.ledger, cal_valid())
+    booked = ("rule", "a", "b", "eligible", "p_eff", "threshold", "significant")
+    assert [[c[f] for f in booked] for c in on["comparisons"]] == [[c[f] for f in booked] for c in off["comparisons"]]
+    assert on["k"] == off["k"] and {c["check"]["status"] for c in on["comparisons"] if c["check"]} == {"PASS", "FAIL"}
+
+
+def test_versions_keep_their_own_receipts_in_the_check(tmp_path):
+    """Version 1 runs and version 2 sells before it buys: each is judged on its
+    own hours, and a version 2 is covered although its version 1 is not."""
+    look = Disk(tmp_path, "de", {PERS: POOR, WEEK: RUNS, f"{WEEK}@v2": PAPER}).look()
+    assert look["r1"] == {WEEK: "BAR MET", f"{WEEK}@v2": "WITHHELD: executable check failed"}
+
+
+def test_equal_p_values_are_ordered_by_name(tmp_path):
+    """Clause 2: ties in booked p_eff go by ascending (A, B)."""
+    look = Disk(tmp_path, "de", {PERS: POOR, f"{WEEK}@v2": RUNS, WEEK: RUNS, NEW: RUNS}).look()
+    r1 = sorted((c for c in look["comparisons"] if c["rule"] == "R1"), key=lambda c: c["threshold"])
+    assert len({c["p_eff"] for c in r1}) == 1
+    assert [c["a"] for c in r1] == sorted([NEW, WEEK, f"{WEEK}@v2"])
+
+
+def test_between_looks_the_check_is_not_run(tmp_path, monkeypatch, capsys):
+    disk = Disk(tmp_path, "de", {PERS: POOR, NEW: PAPER, RANK: RUNS})
+    disk.look()
+    _cli(monkeypatch, tmp_path, {}, markets=["de"])
+    monkeypatch.setattr(cs.feasibility_report.DayBook, "executable", lambda *a: pytest.fail("the check ran"))
+    assert cs.main([]) == 0
+    assert "executable" not in capsys.readouterr().out

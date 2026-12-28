@@ -449,9 +449,10 @@ def test_red_main_workflow_is_wired_and_read_only():
     text = private_file(".github/workflows/red-main.yml").read_text()
     assert re.search(r"workflow_run:\s*\n\s*workflows: \[ci, origin-liveness, mirror-freshness, receipt-push-times, "
                      r"write-gap, stamp-margin, main-push-provenance, jp-kicker, token-route-freshness, ercot-kicker, "
-                     r"hc-routing-jp, hc-routing-ercot\]", text), \
+                     r"hc-routing-jp, hc-routing-ercot, bitcoin-anchors\]", text), \
         ("must run after every CI, origin-liveness, mirror-freshness, receipt-push-times, write-gap, "
-         "stamp-margin, main-push-provenance, jp-kicker, token-route-freshness, ercot-kicker, hc-routing-jp and hc-routing-ercot run")
+         "stamp-margin, main-push-provenance, jp-kicker, token-route-freshness, ercot-kicker, hc-routing-jp, "
+         "hc-routing-ercot and bitcoin-anchors run")
     assert "branches: [main]" in text
     assert re.search(r'- cron:\s*"\d+ \d+ \* \* \*"', text), "must repeat daily while red"
     assert "workflow_dispatch" in text and "--drill" in text, "must be drillable on demand"
@@ -538,7 +539,7 @@ def test_a_red_freshness_run_opens_its_own_issue_and_says_what_red_means():
     assert _go(gh, "workflow_run", target=rma.FRESHNESS) == 0
     assert gh.log == [("create", rma.FRESHNESS.title, "owner")]
     assert gh.read == ("mirror-freshness.yml", None)
-    assert len({t.title for t in rma.TARGETS.values()}) == len(rma.TARGETS) == 14
+    assert len({t.title for t in rma.TARGETS.values()}) == len(rma.TARGETS) == 15
     assert "mirror freshness RED on the mirror" in FakeSMTP.sent[-1]["Subject"]
     still = rma.build_email("email_still_red", {"days": 1, "failed_runs": 3},
                             sender="a@example.test", to="b@example.test", target=rma.FRESHNESS)
@@ -563,16 +564,19 @@ def _freshness_reminder() -> str:
 def test_a_freshness_drill_is_not_reported_as_a_stale_mirror():
     """mirror-freshness.yml's own drill fails on purpose, and red-main cannot see
     that input (its `!inputs.drill` guard is its own). So nothing red-main sends
-    may say the mirror is stale; and since a drill can run while the mirror IS
+    may say the mirror is stale: it lists that beside the other meanings of a red
+    run, a drill among them; and since a drill can run while the mirror IS
     stale, the DRILL sentence may not say the mirror is fine either."""
     gh = FakeGitHub([_run("failure", "2026-11-16T12:50:00Z")])
     assert _go(gh, "workflow_run", target=rma.FRESHNESS) == 0
     first = FakeSMTP.sent[-1]
     assert "stale" not in first["Subject"].lower() and "stale" not in rma.FRESHNESS.title.lower()
-    assert "is failing" in first.get_content() and "stale" not in first.get_content().lower()
-    body = _freshness_reminder()
-    assert "DRILL: a run started with drill=true fails on purpose; it says nothing about the mirror." in body
-    assert "nothing is wrong" not in body.lower()
+    news, _, meanings = first.get_content().partition("Red can mean any of these;")
+    assert "is failing" in news and "stale" not in news.lower() and "STALE: " in meanings
+    for body in (first.get_content(), _freshness_reminder()):
+        body = " ".join(body.split())
+        assert "DRILL: a run started with drill=true fails on purpose; it says nothing about the mirror." in body
+        assert "nothing is wrong" not in body.lower()
 
 
 def test_a_stale_run_after_a_drill_keeps_the_issue_open():
@@ -1835,6 +1839,50 @@ def test_a_green_token_route_run_asks_for_a_check_and_close():
     assert _go(gh, "workflow_run", target=rma.TOKEN_ROUTE) == 0
     assert [e[0] for e in gh.log] == ["comment", "comment"] and [k for k, _ in _checks(gh)] == ["pending", "sent"]
     assert FakeSMTP.sent[-1]["Subject"] == "talea token-route freshness green on main: check and close the issue"
+
+
+def test_red_main_reports_the_bitcoin_anchors_check():
+    """The wiring (the check's `name:` in the trigger list, a step that reads its
+    runs) and what the email says a red run means."""
+    name = re.search(r"^name:\s*(\S+)\s*$",
+                     private_file(".github/workflows/bitcoin-anchors.yml").read_text(), re.M).group(1)
+    text = private_file(".github/workflows/red-main.yml").read_text()
+    listed = re.search(r"workflow_run:\s*\n\s*workflows: \[([^\]]*)\]", text).group(1)
+    assert name in [w.strip() for w in listed.split(",")]
+    step, indent = _step_alone(text, "Report the Bitcoin anchors (issue + email)")
+    key = " " * (indent + 2)
+    assert re.search(rf"^{key}if: \$\{{\{{ always\(\) && !inputs\.drill \}}\}}[ ]*$", step, re.M), step
+    assert re.search(rf"^{key}run: uv run --no-project python scripts/red_main_alert\.py "
+                     rf"--target anchors[ ]*$", step, re.M), step
+    for secret in ("ALERT_SMTP_USER", "ALERT_SMTP_PASSWORD", "ALERT_EMAIL_TO"):
+        assert re.search(rf"^{key}  {secret}: \$\{{\{{ secrets\.{secret} \}}\}}[ ]*$", step, re.M), secret
+    assert rma.TARGETS["anchors"] is rma.ANCHORS
+    gh = FakeGitHub([_run("failure", "2026-12-20T13:27:40Z")])
+    assert _go(gh, "workflow_run", target=rma.ANCHORS) == 0
+    assert _target_log(gh, rma.ANCHORS) == [("create", rma.ANCHORS.title, "owner")]
+    assert gh.read == ("bitcoin-anchors.yml", None)
+    assert "Bitcoin anchors RED on main" in FakeSMTP.sent[-1]["Subject"]
+    sent = " ".join(FakeSMTP.sent[-1].get_content().split())             # the first email, as it went out
+    for meaning in (
+            "LATE, NOT DISCLOSED (exit 1): the earliest Bitcoin block covering a receipt was mined at or after the "
+            "nominal time its prices published, so its anchor does not show that it came first;",
+            "NO BLOCK AFTER 8 DAYS (exit 1): the weekly upgrade did not reach main, or the OpenTimestamps calendars "
+            "did not deliver.",
+            "NOT MEASURED (exit 2, or beside a finding): some days have no answer from an explorer, which the next "
+            "daily run asks again, or a market's files are missing or cannot be read, which someone must repair.",
+            "The run log says which it is.",
+            "None of these in the log: the check failed before its result (checkout, setup, time limit, or a "
+            "traceback)."):
+        assert meaning in sent
+
+
+@pytest.mark.parametrize("key", sorted(set(rma.TARGETS) - {"schedules"}))
+def test_the_first_red_email_says_what_a_red_run_means(key):
+    """A streak that ends before the daily reminder sends no other."""
+    t = rma.TARGETS[key]
+    body = rma.build_email("email_red", {"runs": "", "run_url": "u"}, sender="a@example.test",
+                           to="b@example.test", target=t).get_content()
+    assert t.why and body.replace("\r\n", "\n").endswith(f"\n\n{t.why}\n")
 
 
 def test_token_route_target_is_selectable_and_reads_this_repo(monkeypatch):

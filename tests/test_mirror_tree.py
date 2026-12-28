@@ -141,7 +141,7 @@ PINNED_SCRIPTS = {
     "scripts/mirror_tree.sh": "9464b4828bebe8fb62d8b36180d6b0a2913423a5251646448dab4860b4f97963",
     # (a comment line between the two, so that two pull requests changing one
     # line each can be merged by git)
-    "scripts/publish_mirror.sh": "8bfd10e51c44bf175995cf73409498275c39477c81cfb02d3ac41cb4d6c892f8",
+    "scripts/publish_mirror.sh": "78d855ef64e33276d22e53f6f4173f12ec774b3e96e074eabeb709946db4e94b",
 }
 
 # THE READABLE STATEMENT of what is below the divider, comments and blank lines
@@ -1035,18 +1035,17 @@ def test_the_publisher_commits_and_pushes_the_mirrors_own_repository(staged):
 # The check itself is tested in team/tests; here, what the publisher does with
 # its answer. The stand-in `uv` plays it (GATE_EXIT, GATE_SAYS, GATE_SLEEP) and
 # the alert command (its arguments and body are kept); the stand-in `timeout`
-# can run out (TIMEOUT_FIRES). The publisher ships in OBSERVE mode; ENFORCE is
-# tested on a copy with that one line changed, as the pull request that turns
-# it on will change it.
+# can run out (TIMEOUT_FIRES). The publisher runs in ENFORCE mode; OBSERVE, the
+# way back, is tested on a copy with that one line changed.
 
 CHECK_SAYS = "Data/it/prices.json: bar 3 (line 7)\nprivate-content check: 3 finding(s)"
 
 
-def _enforcing(staged) -> None:
+def _observing(staged) -> None:
     script = staged.repo / "scripts" / "publish_mirror.sh"
     text = script.read_text()
-    assert text.count("\nGATE_MODE=observe\n") == 1
-    script.write_text(text.replace("\nGATE_MODE=observe\n", "\nGATE_MODE=enforce\n"))
+    assert text.count("\nGATE_MODE=enforce\n") == 1
+    script.write_text(text.replace("\nGATE_MODE=enforce\n", "\nGATE_MODE=observe\n"))
 
 
 def _check_line(r) -> str:
@@ -1061,8 +1060,12 @@ def _alerts(staged) -> list[tuple[str, str]]:
     the publisher was by then."""
     folder = staged.top / "alerts"
     sent = [(a.read_text(), a.with_suffix(".body").read_text()) for a in sorted(folder.glob("*.args"))]
-    for args, _ in sent:
+    for args, body in sent:
         assert args.endswith(f"\nsent from {staged.repo.resolve()}\n"), args
+        # The tick's own commit and push can have failed, and the publisher does not know.
+        assert body.endswith("\nThis changes nothing about the receipts.\nThe server's journal has the details, and says whether the "
+                             "tick's own commit and push of the receipts succeeded (a run with nothing new makes none): "
+                             "journalctl -u esios-tick.\n"), body
     return sent
 
 
@@ -1103,7 +1106,7 @@ def test_the_gate_judges_a_fresh_build_against_the_ticks_base_and_then_publishes
                         r"--repo \. --tree (\S+) --base (b{40})", line)
     assert tree and not tree.group(1).startswith(str(staged.home)), line     # a new folder, not the mirror
     assert "timeout -k 30 600" in r.started
-    assert "[mirror] private-content check passed in " in r.stdout and "(mode observe" in r.stdout
+    assert "[mirror] private-content check passed in " in r.stdout and "(mode enforce" in r.stdout
     render, check = (next(l for l in r.started if l.startswith(w)) for w in ("render at ", "check at "))
     epoch = render.removeprefix("render at ")
     assert epoch.isdigit() and check == f"check at {epoch} in {staged.repo.resolve()}"
@@ -1122,7 +1125,11 @@ def test_an_inherited_render_time_is_never_used(staged):
 FAILS = [  # (what the stand-ins are told, what the reason must say)
     ({"GATE_EXIT": "1"}, "the check found 3 finding(s) (exit 1, after "),
     ({"GATE_EXIT": "2"}, "the check could not run (exit 2, after "),
-    ({"GATE_EXIT": "3"}, "the check exited 3 after "),
+    *(({"GATE_EXIT": code}, f"the check exited {code} after ") for code in ("3", "126", "143", "255")),
+    ({"GATE_EXIT": "137"}, "the check did not finish within 600 s (exit 137, after "),
+    ({"GATE_EXIT": "1", "GATE_SAYS": "private-content check: 0 finding(s)"}, "the check found 0 finding(s) (exit 1, after "),
+    ({"GATE_EXIT": "1", "GATE_SAYS": "private-content check: 3x finding(s)"},
+     "the check found an unknown number of finding(s) (exit 1, after "),
     ({"GATE_EXIT": "127"}, "the check could not be started: uv or timeout is missing (exit 127, after "),
     ({"TIMEOUT_FIRES": "1"}, "the check did not finish within 600 s (exit 124, after "),
     ({"MIRROR_BASE": ""}, "no MIRROR_BASE, the trust anchor"),
@@ -1133,7 +1140,6 @@ FAILS = [  # (what the stand-ins are told, what the reason must say)
 @pytest.mark.parametrize("told, reason", FAILS)
 def test_enforcing_any_fail_publishes_nothing_leaves_the_mirror_folder_alone_and_emails_fixed_words(
         staged, told, reason):
-    _enforcing(staged)
     mirror, origin = _a_mirror(staged)
     before, folder = _own_state(mirror), _snapshot(mirror)
     r = staged.publish(mirror, also_set={"GATE_SAYS": CHECK_SAYS, **told})
@@ -1149,8 +1155,36 @@ def test_enforcing_any_fail_publishes_nothing_leaves_the_mirror_folder_alone_and
     _fixed_words(body)
     if "MIRROR_BASE" in told:
         assert not [l for l in r.started if "private_content_check.py" in l]
+    else:
+        tree = Path(next(l for l in r.started if "render_dashboard.py --site" in l).split()[-1])
+        assert tree.name == "tree" and not tree.parent.exists(), "the refused build is still on the disk"
     if "GATE_EXIT" in told:
-        assert "bar 3 (line 7)" in r.stdout                     # the check's own lines: the journal only
+        assert told.get("GATE_SAYS", "bar 3 (line 7)") in r.stdout      # the check's own lines: the journal only
+
+
+@needs_git_and_rsync
+def test_a_mode_in_the_environment_changes_nothing(staged):
+    mirror, origin = _a_mirror(staged)
+    r = staged.publish(mirror, also_set={"GATE_EXIT": "1", "GATE_SAYS": CHECK_SAYS, "GATE_MODE": "observe"})
+    assert r.returncode == 1 and "REFUSED by the private-content gate" in r.stdout, r.stdout + r.stderr
+    assert _git(origin, "rev-list", "--count", "main").strip() == "1"
+
+
+@needs_git_and_rsync
+@pytest.mark.parametrize("told, urgent", [({"GATE_EXIT": "1", "GATE_SAYS": CHECK_SAYS}, True), ({"GATE_EXIT": "2"}, True),
+                                          ({"TIMEOUT_FIRES": "1"}, True), ({"MIRROR_BASE": ""}, True), ({"RSYNC_SYNC_EXIT": "23"}, False)])
+def test_a_refusals_email_says_what_is_urgent_and_no_other_email_does(staged, told, urgent):
+    """The operator reads the email, not INFRA.md, and the next run may publish
+    what this one refused (register T-66). So does the tick after one that had no
+    base: its own base holds what was never checked."""
+    mirror, _ = _a_mirror(staged)
+    staged.publish(mirror, also_set=told)
+    _, body = _alert(staged)
+    assert body.startswith("The public mirror was NOT published")
+    assert (".\nURGENT: the next run may publish the same content. To stop it, archive the public mirror on GitHub before then. "
+            "The steps are in INFRA.md under AFTER A REFUSAL.\n" in body) == urgent == ("URGENT" in body)
+    assert body.splitlines()[1].startswith("Reason: ")
+    assert "\nAFTER A REFUSAL (the email" in private_file("INFRA.md").read_text()
 
 
 @needs_git_and_rsync
@@ -1159,12 +1193,14 @@ def test_observing_any_fail_says_it_continues_and_then_that_it_published(staged,
     """Two emails, each true when it is sent: at the check, that the gate
     would have refused and the publish goes on; after the push, that it was
     published. Never "published" before the push has succeeded."""
+    _observing(staged)
     mirror, origin = _a_mirror(staged)
     r = staged.publish(mirror, also_set={"GATE_SAYS": CHECK_SAYS, **told})
     assert r.returncode == 0 and "[mirror] published [es]" in r.stdout, r.stdout + r.stderr
     assert f"WOULD refuse (observe mode; continuing): {reason}" in r.stdout
     assert _git(origin, "rev-list", "--count", "main").strip() == "2"
     (first_args, first), (last_args, last) = _alerts(staged)
+    assert "URGENT" not in first + last, "nothing was refused"
     assert "--subject talea mirror: the private-content gate would have refused (observe mode; continuing) " in first_args
     assert first.startswith("The private-content gate would have refused this publish. It is in observe mode, "
                             "so the publish continues.")
@@ -1178,8 +1214,8 @@ def test_observing_any_fail_says_it_continues_and_then_that_it_published(staged,
 @needs_git_and_rsync
 @pytest.mark.parametrize("enforce", [True, False])
 def test_a_gate_email_that_fails_is_said_and_changes_nothing_else(staged, enforce):
-    if enforce:
-        _enforcing(staged)
+    if not enforce:
+        _observing(staged)
     mirror, origin = _a_mirror(staged)
     r = staged.publish(mirror, also_set={"GATE_EXIT": "1", "ALERT_EXIT": "1"})
     assert "the email could not be sent" in r.stdout
@@ -1196,8 +1232,8 @@ BOTH_MODES = pytest.mark.parametrize("enforce", [True, False], ids=["enforce", "
 
 
 def _in_mode(staged, enforce: bool) -> None:
-    if enforce:
-        _enforcing(staged)
+    if not enforce:
+        _observing(staged)
 
 
 DESTINATIONS = [  # (the folder MIRROR_DIR names, what the builder's refusal says)
@@ -1496,8 +1532,8 @@ NOT_KNOWN_MODES = pytest.mark.parametrize("mode", ["enforce", "observe", "observ
 
 
 def _in(staged, mode: str) -> dict[str, str]:
-    if mode == "enforce":
-        _enforcing(staged)
+    if mode != "enforce":
+        _observing(staged)
     return {"GATE_EXIT": "1", "GATE_SAYS": CHECK_SAYS} if mode == "observe after a would-refuse" else {}
 
 
@@ -1593,6 +1629,7 @@ def test_a_signal_during_the_push_says_the_outcome_is_not_known(staged, mode):
 def test_observing_a_would_refuse_when_github_already_holds_the_tree_never_says_published(staged):
     """Round 2's other reader: after a would-refuse, a publish that pushes
     nothing new was reported as "published". It says "already up to date"."""
+    _observing(staged)
     mirror, origin = _a_mirror(staged)
     told = {"GATE_EXIT": "1", "GATE_SAYS": CHECK_SAYS}
     assert staged.publish(mirror, also_set=told).returncode == 0
@@ -1614,6 +1651,7 @@ def test_when_the_second_email_cannot_be_sent_the_first_already_said_that_can_ha
     """The first email promises a second. It is not sent (the alert fails)
     although the publish succeeded: the journal says so, and the first email
     named that cause beside a publisher that stopped."""
+    _observing(staged)
     mirror, origin = _a_mirror(staged)
     r = staged.publish(mirror, also_set={"GATE_EXIT": "1", "GATE_SAYS": CHECK_SAYS, "ALERT_FAILS_AT": "001"})
     assert r.returncode == 0 and "[mirror] published [es]" in r.stdout, r.stdout + r.stderr
@@ -1788,6 +1826,7 @@ def test_observing_a_fail_and_then_not_publishing_sends_two_true_emails(staged, 
     """The first email says the gate would have refused and the publish goes
     on; the second, that it was NOT published, why, and that the gate would
     have refused. No email ever says "published"."""
+    _observing(staged)
     mirror, origin = _a_mirror(staged)
     how, reason = AFTER_A_WOULD_REFUSE[which]
     r = staged.publish(mirror, also_set={"GATE_EXIT": "1", "GATE_SAYS": CHECK_SAYS, **how(staged, mirror)})
@@ -1797,7 +1836,7 @@ def test_observing_a_fail_and_then_not_publishing_sends_two_true_emails(staged, 
     assert ("Before that, the private-content gate would have refused this publish (observe mode): "
             "the check found 3 finding(s) (exit 1, after ") in body
     for _, sent in _alerts(staged):
-        assert "was published" not in sent and "mirror published" not in sent
+        assert "was published" not in sent and "mirror published" not in sent and "URGENT" not in sent
     assert _git(origin, "rev-list", "--count", "main").strip() == "1"
 
 
@@ -1879,7 +1918,7 @@ def test_a_signal_during_the_sync_publishes_nothing_and_emails(staged, enforce):
 def test_the_mode_is_in_the_script_and_the_order_is_build_gate_ask_judge_sync_stage_compare_fetch_commit_push():
     raw = (ROOT / "scripts" / "publish_mirror.sh").read_text()
     code = _code(raw)
-    assert re.findall(r"^GATE_MODE=.*$", code, re.M) == ["GATE_MODE=observe"]
+    assert re.findall(r"^GATE_MODE=.*$", code, re.M) == ["GATE_MODE=enforce"]
     assert "${GATE_MODE:-" not in code and "GATE_MODE=\"$" not in code      # never from the environment
     order = [code.index(s) for s in (
         "trap stopped TERM INT HUP",

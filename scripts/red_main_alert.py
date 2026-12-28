@@ -414,6 +414,18 @@ def _hc_routing(slug: str, name: str, check: str) -> Target:
 
 HC_ROUTING_JP = _hc_routing("jp", "JP", "talea-jp-receipt")
 HC_ROUTING_ERCOT = _hc_routing("ercot", "ERCOT", "talea-ercot-receipt")
+ANCHORS = Target(
+    "bitcoin-anchors.yml", "The Bitcoin anchors check is red", "Bitcoin anchors", "on main",
+    "The Bitcoin anchors check", "bitcoin anchors",
+    "The run log says which it is. LATE, NOT DISCLOSED (exit 1): the earliest "
+    "Bitcoin block covering a receipt was mined at or after the nominal time its prices published, "
+    "so its anchor does not show that it came first; GitHub's push time is then its evidence. Disclose "
+    "the day in VERIFY.md section 1 and in DISCLOSED_LATE (scripts/ots_block_lag.py). NO BLOCK AFTER "
+    "8 DAYS (exit 1): the weekly upgrade did not reach main, or the OpenTimestamps calendars did not "
+    "deliver. NOT MEASURED (exit 2, or beside a finding): some days have no answer from an explorer, which "
+    "the next daily run asks again, or a market's files are missing or cannot be read, which someone must "
+    "repair. None of these in the log: the check failed before its result (checkout, setup, time limit, or "
+    "a traceback).")
 SCHEDULES = Target(
     "(every scheduled workflow)", "A scheduled workflow has stopped running",
     "scheduled workflows", "", "A scheduled workflow", "schedules",
@@ -424,7 +436,8 @@ TARGETS = {"ci": CI, "mirror-verify": MIRROR_VERIFY, "liveness": LIVENESS, "fres
            "push-times": PUSH_TIMES, "schedules": SCHEDULES, "write-gap": WRITE_GAP,
            "stamp-margin": STAMP_MARGIN, "provenance": PROVENANCE, "kicker": KICKER,
            "ercot-kicker": ERCOT_KICKER, "token-route": TOKEN_ROUTE,
-           "hc-routing-jp": HC_ROUTING_JP, "hc-routing-ercot": HC_ROUTING_ERCOT}
+           "hc-routing-jp": HC_ROUTING_JP, "hc-routing-ercot": HC_ROUTING_ERCOT,
+           "anchors": ANCHORS}
 
 TITLE = CI.title
 DRILL_TITLE = "[DRILL] CI is red on main — delivery test"
@@ -784,6 +797,7 @@ def build_email(kind: str, facts: dict, *, sender: str, to: str,
             + (f"First red run: {facts['first_red_at']} {_commit(t, facts.get('first_red_sha', ''))}.\n"
                if facts.get("first_red_at") else "")
             + MANUAL_EMAIL)
+    bodies["email_red"] += f"\n\n{t.why}"        # the first email may be the only one
     msg = EmailMessage()
     msg["Subject"] = subjects[kind]
     msg["From"] = sender

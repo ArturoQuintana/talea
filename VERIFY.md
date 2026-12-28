@@ -171,7 +171,10 @@ every target day committed since stamping began and anchored so far:
   pre-publication anchor at all and cannot get one (next paragraph).
 - Re-run it yourself: `python3 scripts/ots_block_lag.py --rows`. It needs
   network access to a public block explorer and fails if it finds a late
-  anchor not listed here.
+  anchor not listed here, or a proof that names no Bitcoin block by the 8th
+  calendar day after its stamp. A day whose block time it cannot get is
+  reported as not measured, never as clean. Its time limit needs a system with
+  `SIGALRM`, so it does not work on Windows.
 
 **Evidence boundaries, stated plainly.** This public mirror was created on
 2026-08-10: days before that date entered it in one bulk commit, so the
