@@ -72,7 +72,7 @@ class FakeSMTP:
         return self
     def __exit__(self, *a):
         return False
-    def starttls(self):
+    def starttls(self, *, context):
         pass
     def login(self, user, password):
         FakeSMTP.attempts += 1
@@ -89,9 +89,12 @@ def _reset_smtp():
 
 class FakeGitHub:
     """`flows` maps (file, repo) to (GitHub's workflow record or None, the
-    newest scheduled run or None); a value that is an Exception is raised."""
+    newest scheduled run or None); a value that is an Exception is raised.
+    `whole` maps the same key to the newest scheduled run in the list of ALL
+    runs, when it differs from the filtered answer."""
+    whole: dict = {}
     def __init__(self, flows, issue=None, faults=(), comments=()):
-        self.flows, self.issue, self.log = flows, issue, []
+        self.flows, self.issue, self.log, self.asked_twice = flows, issue, [], []
         self.faults, self.comments = list(faults), list(comments)
     def _get(self, file, repo, i):
         got = self.flows[(file, repo)]
@@ -103,6 +106,12 @@ class FakeGitHub:
         return self._get(file, repo, 0)
     def newest_scheduled_run(self, file, repo=None):
         return self._get(file, repo, 1)
+    def newest_scheduled_in_all_runs(self, file, repo=None):
+        self.asked_twice.append(file)
+        got = self.whole.get((file, repo), self._get(file, repo, 1))
+        if isinstance(got, Exception):
+            raise got
+        return got
     def open_issue(self, title):
         if getattr(self, "issues_fail", None):
             raise self.issues_fail
@@ -250,6 +259,7 @@ def test_the_real_scheduled_workflows_are_read_with_the_approved_thresholds():
     assert hours == {"ercot.yml": 32, "jp.yml": pytest.approx(33.6), "liveness.yml": 40,
                      "main-push-provenance.yml": 22, "mirror-freshness.yml": 34, "receipt-push-times.yml": 40, "red-main.yml": 40,
                      "stamp-margin.yml": 40, "token-route-freshness.yml": 40, "write-gap.yml": 40,
+                     "hc-routing-jp.yml": 40, "hc-routing-ercot.yml": 40,
                      "verify.yml (on ArturoQuintana/talea)": 40}
     assert "ci.yml" not in got
 
@@ -312,6 +322,91 @@ def test_a_first_stop_opens_the_issue_and_emails_and_exits_zero(tmp_path):
     assert msg["Subject"] == f"talea scheduled workflow STOPPED: ladder.yml; verify.yml (on {MIRROR})"
     assert "https://example.test/issues/7" in msg.get_content()
     assert msg["Cc"] == ENV["ALERT_SMTP_USER"]
+
+
+@pytest.mark.parametrize("stale", [_ran(70.6), None], ids=["an old run", "no run"])
+def test_a_stale_answer_about_scheduled_runs_is_not_a_stop(tmp_path, capsys, stale):
+    """2026-12-27: for two runs 18 seconds apart GitHub's filtered list named
+    ercot.yml's scheduled run of three days before, while newer ones existed;
+    five minutes later it was right again. The list of all runs is read before
+    a stop is told."""
+    root = _tree(tmp_path, {"ladder.yml": LADDER})
+    gh = FakeGitHub(_all_running(root) | {("ladder.yml", None): (_active(), stale)})
+    gh.whole = {("ladder.yml", None): _ran(2.6)}
+    assert _go(gh, root) == 0
+    assert gh.issue is None and FakeSMTP.sent == []
+    out = capsys.readouterr().out
+    assert f"ladder.yml: running (newest scheduled run {_ago(2.6)}" in out
+    assert "ladder.yml: GitHub's list of scheduled runs was out of date" in out
+
+
+def test_a_newer_run_that_is_still_too_old_is_a_stop(tmp_path):
+    """The second list moves the age, not the rule."""
+    root = _tree(tmp_path, {"ladder.yml": LADDER})
+    gh = FakeGitHub(_all_running(root) | {("ladder.yml", None): (_active(), _ran(70.6))})
+    gh.whole = {("ladder.yml", None): _ran(40)}
+    assert _go(gh, root) == 0
+    assert gh.issue["body"].endswith("Stopped: ladder.yml") and "no scheduled run for 40.0 h" in gh.issue["body"]
+
+
+def test_the_second_list_is_the_workflow_s_own_repository_s(tmp_path):
+    root = _tree(tmp_path, {"ladder.yml": LADDER})
+    gh = FakeGitHub(_all_running(root) | {("verify.yml", MIRROR): (_active(), _ran(70.6))})
+    gh.whole = {("verify.yml", MIRROR): _ran(2.6)}
+    assert _go(gh, root) == 0
+    assert gh.issue is None and FakeSMTP.sent == []
+
+
+NO_ZONE = {"event": "schedule", "created_at": "2026-11-20T00:00:00"}
+
+
+@pytest.mark.parametrize("first", [_ran(33), None], ids=["an old run", "no run"])
+def test_a_second_answer_whose_time_has_no_zone_leaves_the_first_standing(tmp_path, capsys, first):
+    root = _tree(tmp_path, {"ladder.yml": LADDER})
+    old = {"state": "active", "created_at": _ago(900)}
+    gh = FakeGitHub(_all_running(root) | {("ladder.yml", None): (old, first)})
+    gh.whole = {("ladder.yml", None): NO_ZONE}
+    assert _go(gh, root) == 0
+    assert gh.issue["body"].endswith("Stopped: ladder.yml")
+    assert "the list of all runs could not be used (TypeError)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("whole", [_ran(33), _ran(60), None, OSError("down")],
+                         ids=["the same run", "an older one", "none", "unreadable"])
+def test_a_real_stop_is_told_whatever_the_second_list_says(tmp_path, whole):
+    root = _tree(tmp_path, {"ladder.yml": LADDER})
+    gh = FakeGitHub(_all_running(root) | {("ladder.yml", None): (_active(), _ran(33))})
+    gh.whole = {("ladder.yml", None): whole}
+    assert _go(gh, root) == 0
+    assert gh.issue["body"].endswith("Stopped: ladder.yml") and "no scheduled run for 33.0 h" in gh.issue["body"]
+
+
+def test_the_second_list_is_read_only_for_a_stop_by_age(tmp_path):
+    """A disabled workflow is stopped whatever ran; a running one needs no
+    second look."""
+    root = _tree(tmp_path, {"daily.yml": DAILY, "ladder.yml": LADDER})
+    gh = FakeGitHub(_all_running(root) | {
+        ("ladder.yml", None): ({"state": "disabled_manually", "created_at": _ago(900)}, _ran(40))})
+    gh.whole = {("ladder.yml", None): _ran(1)}
+    assert _go(gh, root) == 0
+    assert gh.issue["body"].endswith("Stopped: ladder.yml")
+    assert gh.asked_twice == []
+
+
+def test_the_newest_scheduled_run_is_found_among_all_runs():
+    asked = []
+
+    def call(method, path, body=None, *, repo=None, auth=True):
+        asked.append((path, repo))
+        return {"workflow_runs": [{"event": "workflow_dispatch", "created_at": _ago(1)},
+                                  {"event": "schedule", "created_at": _ago(9)},
+                                  {"event": "schedule", "created_at": _ago(3)}]}
+    gh = rma.GitHub("o/r", "t")
+    gh.call = call
+    assert gh.newest_scheduled_in_all_runs("ladder.yml", MIRROR) == {"event": "schedule", "created_at": _ago(3)}
+    assert asked == [("/actions/workflows/ladder.yml/runs?per_page=100", MIRROR)]
+    gh.call = lambda *a, **k: {"workflow_runs": []}
+    assert gh.newest_scheduled_in_all_runs("ladder.yml") is None
 
 
 def test_while_stopped_only_the_daily_schedule_reminds(tmp_path):

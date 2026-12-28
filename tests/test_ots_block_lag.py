@@ -12,7 +12,7 @@ import hashlib
 import importlib.util
 import json
 import urllib.error
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -177,12 +177,38 @@ def test_a_late_anchor_is_a_finding_unless_it_is_a_disclosed_date(tmp_path):
     assert lag.summarise(rows)["tightest"] is None
 
 
-def test_disclosed_late_set_is_exactly_the_three_dates_in_verify_md():
-    assert lag.DISCLOSED_LATE == frozenset({
-        ("es", "2026-08-09"), ("de", "2026-08-28"), ("de", "2026-10-11")})
-    verify = " ".join((ROOT / "VERIFY.md").read_text().split())
-    for needle in ("2026-08-09", "2026-08-28", "2026-10-11", "scripts/ots_block_lag.py"):
-        assert needle in verify, f"VERIFY.md must disclose {needle}"
+def test_the_disclosed_late_set_is_exactly_the_table_in_verify_md():
+    """Both ways: a date added to the script alone would hide a late anchor, and
+    one in the page alone would keep failing the script."""
+    import re
+    verify = (ROOT / "VERIFY.md").read_text()
+    table = verify.split("**On six target days the block came too late", 1)[1].split("\n- **", 1)[0]
+    table, pushes = table.split("The four from October on are still covered", 1)
+    listed = re.findall(r"^  \| ([A-Z]+) (\d{4}-\d{2}-\d{2})\b", table, re.M)
+    assert {(m.lower(), day) for m, day in listed} == lag.DISCLOSED_LATE
+    # written out once more, so that one wrong date put in both places does not pass
+    assert sorted(lag.DISCLOSED_LATE) == [
+        ("de", "2026-08-28"), ("de", "2026-10-11"), ("de", "2026-11-25"), ("de", "2026-12-18"),
+        ("es", "2026-08-09"), ("es", "2026-12-18")]
+    assert len(listed) == 6, "the heading says six"
+    # the weak check of the four that have one: the push's time, and its distance to publication
+    pushed = re.findall(r"^  \| ([A-Z]+) (\d{4}-\d{2}-\d{2}) \| (\S+ \d\d:\d\d:\d\d)[^|]*\| (\d+) min \|$", pushes, re.M)
+    assert [(m, day) for m, day, _, _ in pushed] == listed[2:]
+    # read from GitHub's activity record on 2026-12-27; to the second, because
+    # the minutes below are rounded and would hide a small change
+    assert [at for _, _, at, _ in pushed] == [
+        "2026-10-10 09:01:12", "2026-11-24 10:01:34", "2026-12-17 10:01:38", "2026-12-17 10:01:38"]
+    for market, day, at, minutes in pushed:
+        margin = lag.reference_instant(market.lower(), day) - datetime.fromisoformat(at).replace(tzinfo=UTC)
+        assert round(margin.total_seconds() / 60) == int(minutes), (market, day)
+    assert "scripts/ots_block_lag.py" in verify
+
+
+def test_the_median_of_an_even_number_of_days_is_between_the_two_middle_ones():
+    at = datetime(2026, 11, 1, 10, 0, tzinfo=UTC)
+    rows = [lag.Row(f"2026-11-0{n}", at, n, at + timedelta(minutes=m), at + timedelta(hours=3))
+            for n, m in enumerate((10, 20, 40, 90), 1)]
+    assert lag.summarise(rows)["lag_median"] == 30 and lag.summarise(rows[:3])["lag_median"] == 20
 
 
 # --- the explorer ---

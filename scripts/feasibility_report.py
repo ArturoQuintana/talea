@@ -18,7 +18,11 @@ needs energy already stored, a buy needs room, and the receipt's own efficiency
 and fee apply to whatever actually moves.
 
 It is a MEASUREMENT. It changes no ledger row and no decision rule: the
-pre-registered comparisons are defined on the booked P&L.
+pre-registered comparisons are decided on the booked P&L. (Amendment 2,
+2026-12-27: a comparison with a strategy version registered in its market after
+that ratification must also hold on dispatch()'s daily-reset P&L. This script
+does not run that check yet; register T-57. That rule names dispatch() as the
+definition, so changing what dispatch() computes amends a ratified rule.)
 
     python3 scripts/feasibility_report.py            # ES
     python3 scripts/feasibility_report.py --all      # every market under Data/

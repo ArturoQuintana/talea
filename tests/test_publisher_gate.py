@@ -14,6 +14,8 @@ from __future__ import annotations
 import importlib.util
 import os
 import re
+import smtplib
+import ssl
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -91,7 +93,7 @@ class FakeSMTP:
     def __exit__(self, *a):
         return False
 
-    def starttls(self):
+    def starttls(self, *, context):
         pass
 
     def login(self, user, password):
@@ -137,6 +139,51 @@ def test_an_alert_that_cannot_be_sent_says_so_and_never_raises(monkeypatch, tmp_
     assert "alert email FAILED: OSError" in out and "secret-detail" not in out
 
 
+SENSITIVE = "operator@example.test app-password"      # made up; no log may show it
+
+
+@pytest.mark.parametrize("step, error, says", [
+    ("starttls", ssl.SSLCertVerificationError(1, SENSITIVE), "SSLCertVerificationError"),
+    ("login", smtplib.SMTPAuthenticationError(535, SENSITIVE.encode()), "SMTPAuthenticationError (SMTP codes [535])"),
+    ("send_message", smtplib.SMTPRecipientsRefused({SENSITIVE: (550, b"no")}), "SMTPRecipientsRefused (SMTP codes [550])"),
+    ("send_message", smtplib.SMTPRecipientsRefused({SENSITIVE: "no code"}), "SMTPRecipientsRefused"),
+    (None, None, None),
+])
+def test_the_server_is_verified_before_the_login_and_a_failure_goes_no_further(
+        monkeypatch, tmp_path, capsys, step, error, says):
+    """Both senders: the digest, whose failure never stops the tick, and the
+    publisher's alert, which returns False. The log names the class and the
+    server's numbers: the text can hold an address."""
+    _configured(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli, "build_digest", lambda: ("subject", "body"))
+    order = ["starttls", "login", "send_message"]
+    calls = []
+
+    class Ordered(FakeSMTP):
+        def _do(self, name):
+            calls.append(name)
+            if name == step:
+                raise error
+        def starttls(self, *, context):
+            assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+            self._do("starttls")
+        def login(self, user, password):
+            self._do("login")
+        def send_message(self, msg):
+            self._do("send_message")
+    reached = order[:order.index(step) + 1] if step else order
+    assert cli.email_alert("s", "b", _smtp=Ordered) is (step is None)
+    assert calls == reached
+    calls.clear()
+    assert cli.email_digest({"settled": [{"x": 1}], "primary_receipt_stands": True}, _smtp=Ordered) is None
+    assert calls == reached
+    out, err = capsys.readouterr()
+    assert "example.test app" not in out + err
+    if step:
+        assert out.splitlines() == [f"[esios-paper] alert email FAILED: {says}",
+                                    f"[esios-paper] digest email FAILED (non-fatal): {says}"]
+
+
 class PartlyRefusing(FakeSMTP):
     refuse: dict = {}
 
@@ -168,7 +215,7 @@ def test_the_digest_shares_the_rule(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(cli, "build_digest", lambda: ("subject", "body"))
     PartlyRefusing.refuse = {"operator@example.test": (550, b"no")}
     cli.email_digest({"settled": [{"x": 1}], "primary_receipt_stands": True}, _smtp=PartlyRefusing)
-    assert "digest email FAILED" in capsys.readouterr().out
+    assert "digest email FAILED (non-fatal): RecipientRefused (SMTP codes [550])" in capsys.readouterr().out
 
 
 def test_the_alert_command_reads_its_body_file_and_answers_with_its_exit(tmp_path, monkeypatch):

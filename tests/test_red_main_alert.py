@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import smtplib
+import ssl
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -144,8 +146,8 @@ class FakeSMTP:
         return self
     def __exit__(self, *a):
         return False
-    def starttls(self):
-        pass
+    def starttls(self, *, context):
+        assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
     def login(self, user, password):
         if FakeSMTP.fail:
             raise OSError("smtp down")
@@ -250,6 +252,38 @@ def test_smtp_failure_fails_the_run_after_the_issue_is_filed(capsys):
     assert _go(gh, "workflow_run") == 1
     assert gh.log == [("create", rma.TITLE, "owner")]
     assert "EMAIL-FAILED" in capsys.readouterr().out
+
+
+SENSITIVE = "operator@example.test app-password"      # made up; no log may show it
+
+
+@pytest.mark.parametrize("step, error, says", [
+    ("starttls", ssl.SSLCertVerificationError(1, SENSITIVE), "SSLCertVerificationError"),
+    ("login", smtplib.SMTPAuthenticationError(535, SENSITIVE.encode()), "SMTPAuthenticationError (SMTP codes [535])"),
+    ("send_message", smtplib.SMTPRecipientsRefused({SENSITIVE: (550, b"no")}), "SMTPRecipientsRefused (SMTP codes [550])"),
+    ("send_message", smtplib.SMTPRecipientsRefused({SENSITIVE: "no code"}), "SMTPRecipientsRefused"),
+])
+def test_an_email_that_fails_goes_no_further_and_its_text_is_not_printed(monkeypatch, capsys, step, error, says):
+    """The server is verified, then the login, then the message. A failure stops
+    there, the issue is filed all the same, and the run fails. The log names the
+    class and the server's numbers: the text can hold an address."""
+    order = ["starttls", "login", "send_message"]
+    calls = []
+    for name in order:
+        def called(self, *a, _name=name, _real=getattr(FakeSMTP, name), **k):
+            calls.append(_name)
+            if _name == step:
+                raise error
+            return _real(self, *a, **k)
+        monkeypatch.setattr(FakeSMTP, name, called)
+    gh = FakeGitHub(RED_32_DAYS[3:])
+    assert _go(gh, "workflow_run") == 1
+    assert gh.log == [("create", rma.TITLE, "owner")] and FakeSMTP.sent == []
+    assert calls == order[:order.index(step) + 1]
+    out, err = capsys.readouterr()
+    assert [line for line in out.splitlines() if "EMAIL-FAILED" in line] == [
+        f"[red-main] EMAIL-FAILED (email_red): {says}"]
+    assert "example.test app" not in out + err
 
 
 def test_drill_proves_both_channels_and_cleans_up():
@@ -414,9 +448,10 @@ def test_mirror_runs_are_read_without_the_token_when_github_refuses_it():
 def test_red_main_workflow_is_wired_and_read_only():
     text = private_file(".github/workflows/red-main.yml").read_text()
     assert re.search(r"workflow_run:\s*\n\s*workflows: \[ci, origin-liveness, mirror-freshness, receipt-push-times, "
-                     r"write-gap, stamp-margin, main-push-provenance, jp-kicker, token-route-freshness, ercot-kicker\]", text), \
+                     r"write-gap, stamp-margin, main-push-provenance, jp-kicker, token-route-freshness, ercot-kicker, "
+                     r"hc-routing-jp, hc-routing-ercot\]", text), \
         ("must run after every CI, origin-liveness, mirror-freshness, receipt-push-times, write-gap, "
-         "stamp-margin, main-push-provenance, jp-kicker, token-route-freshness and ercot-kicker run")
+         "stamp-margin, main-push-provenance, jp-kicker, token-route-freshness, ercot-kicker, hc-routing-jp and hc-routing-ercot run")
     assert "branches: [main]" in text
     assert re.search(r'- cron:\s*"\d+ \d+ \* \* \*"', text), "must repeat daily while red"
     assert "workflow_dispatch" in text and "--drill" in text, "must be drillable on demand"
@@ -503,7 +538,7 @@ def test_a_red_freshness_run_opens_its_own_issue_and_says_what_red_means():
     assert _go(gh, "workflow_run", target=rma.FRESHNESS) == 0
     assert gh.log == [("create", rma.FRESHNESS.title, "owner")]
     assert gh.read == ("mirror-freshness.yml", None)
-    assert len({t.title for t in rma.TARGETS.values()}) == len(rma.TARGETS) == 12
+    assert len({t.title for t in rma.TARGETS.values()}) == len(rma.TARGETS) == 14
     assert "mirror freshness RED on the mirror" in FakeSMTP.sent[-1]["Subject"]
     still = rma.build_email("email_still_red", {"days": 1, "failed_runs": 3},
                             sender="a@example.test", to="b@example.test", target=rma.FRESHNESS)
@@ -802,7 +837,7 @@ TUE_GREEN = _rerun("success", "2026-11-09T16:01:20Z", "2026-11-09T16:01:20Z", "c
 MON_RERUN_RED = _rerun("failure", "2026-11-08T16:01:20Z", "2026-11-09T20:30:00Z", "b" * 40)
 
 
-BY_ATTEMPT = [rma.KICKER, rma.TOKEN_ROUTE]
+BY_ATTEMPT = [rma.KICKER, rma.TOKEN_ROUTE, rma.HC_ROUTING_JP, rma.HC_ROUTING_ERCOT]
 
 
 def _issue_of(target) -> dict:
@@ -811,7 +846,7 @@ def _issue_of(target) -> dict:
 
 
 def test_exactly_the_kicker_and_the_token_route_check_are_placed_by_attempt():
-    assert sorted(k for k, t in rma.TARGETS.items() if t.by_attempt) == ["ercot-kicker", "kicker", "token-route"]
+    assert sorted(k for k, t in rma.TARGETS.items() if t.by_attempt) == ["ercot-kicker", "hc-routing-ercot", "hc-routing-jp", "kicker", "token-route"]
 
 
 @pytest.mark.parametrize("target", BY_ATTEMPT, ids=lambda t: t.label)
@@ -1815,6 +1850,32 @@ def test_token_route_target_is_selectable_and_reads_this_repo(monkeypatch):
     assert seen == {"target": rma.TOKEN_ROUTE, "watch_repo": None}
 
 
+# the targets whose check judges main as it is when it runs, and where its log says so
+JUDGE_MAIN_AS_IT_IS = [rma.TOKEN_ROUTE, rma.HC_ROUTING_JP, rma.HC_ROUTING_ERCOT]
+
+
+@pytest.mark.parametrize("target", [rma.HC_ROUTING_JP, rma.HC_ROUTING_ERCOT], ids=lambda t: t.label)
+def test_a_routing_alert_names_the_triggering_commit_and_where_the_judged_one_is(target):
+    """The first red, the check-and-close request and the late report: each
+    names the commit that TRIGGERED the run, and sends the reader to the log."""
+    note = ('the run log\'s "main at" line names the main judged and its verdict line the '
+            "receipt's push, if the run got that far")
+    red, green = _krun("failure", "2026-12-06T16:20:00Z", "a" * 40), _krun("success", "2026-12-07T16:20:00Z", "b" * 40)
+    gh = FakeGitHub([red])
+    assert _go(gh, "workflow_run", target=target) == 0
+    first = FakeSMTP.sent[-1]
+    assert f"(triggering commit `aaaaaaa`; {note})" in gh.filed[-1]["body"]
+    assert first["Subject"].endswith("— triggering commit aaaaaaa")
+    assert f"(triggering commit aaaaaaa; {note})" in first.get_content()
+    gh = FakeGitHub([green, red], issue=dict(_issue_of(target), body=_naming(target, red)))
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert f"(triggering commit bbbbbbb; {note})" in FakeSMTP.sent[-1].get_content(), "the check-and-close email too"
+    gh = FakeGitHub([green, red])                       # late: a newer green hid the red
+    assert _go(gh, "workflow_run", target=target) == 0
+    assert f"(triggering commit `aaaaaaa`; {note})" in gh.filed[-1]["body"]
+    assert "the one that triggered the run" in target.why
+
+
 def test_the_token_route_alert_names_the_triggering_commit_and_where_the_judged_one_is():
     """Review, the token-route check's round 1: the check judges main as it is when it runs (B),
     not the commit its run was created at (A). Every message names A as the
@@ -1843,7 +1904,7 @@ def test_the_token_route_alert_names_the_triggering_commit_and_where_the_judged_
 
 def test_every_other_target_keeps_its_commit_wording():
     for key, t in rma.TARGETS.items():
-        if key == "token-route":
+        if t in JUDGE_MAIN_AS_IT_IS:
             continue
         assert (t.commit_word, t.commit_note) == ("commit", ""), key
         green = rma.build_email("email_green", {"sha": "c" * 40, "run_url": "R", "issue_url": "I"},

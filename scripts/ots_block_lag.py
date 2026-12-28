@@ -44,6 +44,7 @@ import argparse
 import hashlib
 import json
 import re
+import statistics
 import sys
 import time as _time
 import urllib.error
@@ -79,6 +80,9 @@ DISCLOSED_LATE = frozenset({
     ("es", "2026-08-09"),   # first day of ES stamping; proof submitted late that day
     ("de", "2026-08-28"),   # first day of DE stamping
     ("de", "2026-10-11"),   # block mined minutes after the nominal 12:40 Berlin
+    ("de", "2026-11-25"),   # stamped 10:00 UTC, anchored in the block of 12:14, the eighth after the stamp
+    ("de", "2026-12-18"),   # stamped 10:00 UTC, anchored in the block of 13:14, the tenth after the stamp
+    ("es", "2026-12-18"),   # stamped 10:01 UTC, the same block
 })
 
 
@@ -225,7 +229,7 @@ def summarise(rows: list[Row]) -> dict:
     lags = sorted(r.lag_min for r in rows)
     on_time = sorted(r.margin_min for r in rows if r.block < r.reference)
     return {"targets": len(rows), "first": rows[0].target, "last": rows[-1].target,
-            "lag_median": lags[len(lags) // 2], "lag_max": lags[-1],
+            "lag_median": statistics.median(lags), "lag_max": lags[-1],
             "late": len(late(rows)),
             "under_1h": sum(1 for m in on_time if m < 60),
             "tightest": on_time[0] if on_time else None}

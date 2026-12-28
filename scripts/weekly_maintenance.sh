@@ -32,8 +32,17 @@ fi
 
 # Every market's OTS proofs (ES now at Data/es/ots; all markets covered uniformly,
 # fixing the old es+de-only list). Data/<slug>/ots/*.txt.ots.
+# A proof that already holds a Bitcoin block is skipped. The client would leave it
+# as it is and ask no calendar about it, but starting the client once per old proof
+# made the run longer each week. The bytes are OpenTimestamps' tag for a Bitcoin
+# attestation (the same as BITCOIN_TAG in ots_block_lag.py); a proof that only
+# waits on a calendar does not have them. If grep fails, the client is started.
+# A damaged proof that still holds the tag is skipped without a word (before, the
+# client printed an error for it each Sunday and repaired nothing).
+BITCOIN_TAG=$'\x05\x88\x96\x0d\x73\xd7\x19\x01'
 for f in Data/*/ots/*.txt.ots; do
   [ -e "$f" ] || continue
+  LC_ALL=C grep -aqF -- "$BITCOIN_TAG" "$f" && continue
   uvx --from opentimestamps-client==0.7.2 ots upgrade "$f" || true   # pinned (see __main__.OTS_CLIENT)
 done
 rm -f Data/*/ots/*.bak
@@ -45,13 +54,16 @@ fi
 
 # Sync, then push — the rebase-retry the ERCOT/JP Actions writers use (like
 # theirs, without --autostash: a dirty tree must make the pull refuse). This
-# run holds the checkout for ~7 minutes (one `ots upgrade` per proof) starting
-# 11:00 UTC, inside the ERCOT ladder's usual push window, so "origin moved since
-# our pull" is the EXPECTED case here, not a rare race: a bare `git push` is
+# run holds the checkout for minutes (the fetch, then one `ots upgrade` per proof
+# still waiting for its block) from 12:00 Madrid, inside the ERCOT ladder's usual
+# push window, so "origin moved since our pull" is the EXPECTED case here, not a
+# rare race: a bare `git push` is
 # rejected, and the unit failed exactly that way on 2026-11-08. Runs even when
 # this pass committed nothing, so an earlier unpushed commit is flushed too.
-# Writers own disjoint Data/<slug>/ paths (conflict-free); a conflict aborts the
-# rebase and leaves local state intact. Never a force-push.
+# The paths are no longer disjoint (this run also commits the ots/ proofs of ERCOT
+# and JP), so the rebase is not conflict-free by construction; no case is known
+# where both change one file. A conflict aborts the rebase and leaves local state
+# intact. Never a force-push.
 for attempt in 1 2 3; do
   git pull --rebase && git push && exit 0
   git rebase --abort 2>/dev/null   # no-op unless a conflict left one half-applied

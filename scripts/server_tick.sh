@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The server tick: pull (the Mac still pushes code/docs), then run the daily
-# pass. Invoked by systemd (esios-tick.timer, 11:00 + 17:00 Europe/Madrid,
-# Persistent=true). The tick itself owns all safety (leak guard, retries).
+# pass. Invoked by systemd (esios-tick.timer, 11:00, 12:30 and 17:00
+# Europe/Madrid, Persistent=true; INFRA.md, SCHEDULERS). The tick itself
+# owns all safety (leak guard, retries).
 set -uo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.local/bin:$PATH"
@@ -9,8 +10,10 @@ export PATH="$HOME/.local/bin:$PATH"
 # while ERCOT/JP Actions pushed to main), rebase our unpushed Data commits onto
 # origin rather than staying stuck forever (incident 2026-11-03..09: a bare
 # --ff-only failed every tick for 6 days; ES/DE/GB never reached origin and
-# ERCOT never reached the mirror). Writers own disjoint Data/<slug>/ paths; on
-# any conflict the rebase is aborted and the tick continues on local state.
+# ERCOT never reached the mirror). The paths are no longer disjoint (the weekly run
+# also commits the ots/ proofs of ERCOT and JP), so the rebase is not conflict-free
+# by construction; no case is known where both change one file. On a conflict the
+# rebase is aborted and the tick continues on local state.
 # Never a force-push; published history is never rewritten. Deliberately NOT
 # --autostash: on a dirty tree it can exit 0 with conflict markers left in a
 # data file (which `git add Data` would then commit) — a dirty tree makes the

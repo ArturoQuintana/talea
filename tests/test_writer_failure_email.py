@@ -338,9 +338,11 @@ CANCELLED_WHAT = ("The run was cancelled. If its tick step had started, a receip
 @pytest.mark.parametrize("workflow", sorted(WRITERS))
 def test_a_cancelled_run_says_cancelled_and_what_that_may_mean(tmp_path, workflow):
     """Each writer's own notify script, run as written, emails the agreed
-    paragraph in full."""
+    paragraph in full, and verifies the mail server before it logs in."""
     done, sent = _run(tmp_path, {**FACTS, **SECRETS, "STATUS": "cancelled"}, workflow)
     assert done.returncode == 0, done.stderr
+    assert sent[0]["calls"][:2] == ["starttls", ["login", "alerts@example.test", "pw"]]
+    assert sent[0]["tls"] == {"is_context": True, "check_hostname": True, "verify_required": True}
     headers, body = _message(sent)
     assert headers["Subject"] == "talea ercot-tick CANCELLED: run 5 attempt 2"
     assert CANCELLED_WHAT in body, body

@@ -9,10 +9,13 @@ naive reading would pass."""
 import hashlib
 import importlib.util
 import json
+import subprocess
+import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from conftest import private_file
 
 _SPEC = importlib.util.spec_from_file_location(
     "compare_strategies",
@@ -452,7 +455,9 @@ def test_decision_look_flags_two_shadows_meeting_r1(monkeypatch, tmp_path, capsy
     rows = DECISIVE + [r for r in head_to_head(WEEK, PERS, 30, 0) if r["strategy"] == WEEK]
     _cli(monkeypatch, tmp_path, {"de": rows})
     assert cs.main(["--decision-look"]) == 0
-    assert "more than one shadow meets R1" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "more than one shadow meets R1" in out
+    assert "that is the operator's decision" in out
 
 
 def test_decision_look_refuses_without_the_frozen_calibration(monkeypatch, tmp_path, capsys):
@@ -468,8 +473,12 @@ def test_as_of_and_missing_ledger_on_the_cli(monkeypatch, tmp_path, capsys):
     _cli(monkeypatch, tmp_path, {"de": DECISIVE}, markets=["de", "pt"])
     assert cs.main(["--as-of", "2026-11-11T12:00:00"]) == 0       # before any settlement
     out = capsys.readouterr().out
-    assert "0W-0T-0L — 0 of 30" in out and "PT  no ledger in this checkout" in out
-    assert "to reproduce" not in out
+    assert "PT  no ledger in this checkout" in out and "to reproduce" not in out
+    # what an empty ledger prints: no strategy is named that had no settled row yet
+    assert "the primary does not commit in this market" in out and "rankblend" not in out
+    _cli(monkeypatch, tmp_path, {"de": head_to_head(RANK, PERS, 2, 1, settled=BEFORE) + DECISIVE})
+    assert cs.main(["--as-of", "2026-11-11T12:00:00"]) == 0       # only rows from before the amendment
+    assert "0W-0T-0L — 0 of 30" in capsys.readouterr().out
 
 
 def test_single_pair_shows_counts_only(monkeypatch, tmp_path, capsys):
@@ -490,3 +499,303 @@ def test_cli_rejects_one_strategy_or_an_unknown_market(monkeypatch, tmp_path):
     for argv in ([RANK], ["--market", "atlantis"]):
         with pytest.raises(SystemExit):
             cs.main(argv)
+
+
+# ---- Amendment 2: a covered comparison decides nothing yet ------------------
+
+NEW = "battery-2h2h-gbm"                    # a made-up name, registered after ratification
+EIGHT = ("es", "de", "gb", "ercot", "it", "pt", "fr", "jp")
+FOUR = (PERS, CLIM, RANK, WEEK)
+HELD = "WITHHELD: check not computed (not built)"
+VERDICT_WORDS = ("SIGNIFICANT", "BAR MET", "DOMINATED")
+
+
+def ladder(*order, days=60, version=None):
+    """Every day the first name earns most, the next less, and so on. `version`
+    gives some names another version."""
+    return [row(day(i), s, 100.0 - 10 * rank, version=(version or {}).get(s, "1"))
+            for i in range(days) for rank, s in enumerate(order)]
+
+
+def test_the_list_at_ratification_is_the_policys_sentence():
+    assert cs.AT_RATIFICATION == {(m, s) for m in EIGHT for s in FOUR}
+    policy = private_file("docs/multiple-comparisons-policy.md").read_text()
+    said = " ".join(policy.split("## Amendment 2", 1)[1].split())
+    assert ("(`battery-2h2h-` persistence, climatology, rankblend and weekly, each v1) and the "
+            "markets were ES, DE, GB, ERCOT, IT, PT, FR and JP") in said
+
+
+def test_only_two_versions_from_before_ratification_are_uncovered():
+    for m in EIGHT:
+        assert not any(cs.is_covered(m, a, b) for a in FOUR for b in FOUR)
+        for old in FOUR:
+            for new in (NEW, f"{old}@v2", ""):
+                assert cs.is_covered(m, new, old) and cs.is_covered(m, old, new)
+    assert cs.is_covered("nl", CLIM, PERS)       # an old version in a new market
+
+
+def _look(rows, slug="de", **k):
+    return cs.market_look(slug, rows, cal_valid(), **k)
+
+
+def test_a_covered_r1_winner_is_withheld_and_no_verdict_word_is_printed(monkeypatch, tmp_path, capsys):
+    _cli(monkeypatch, tmp_path, {"de": head_to_head(NEW, PERS, 30, 0)}, markets=["de"])
+    assert cs.main(["--decision-look"]) == 0
+    out = capsys.readouterr().out
+    assert f"vs 0.004167 -> {HELD}" in out and f"R1 gbm: {HELD}" in out
+    assert not [w for w in VERDICT_WORDS if w in out], out
+    assert cs.main([]) == 0                      # between looks: counts, as before
+    out = capsys.readouterr().out
+    assert "30W-0T-0L" in out and "WITHHELD" not in out
+
+
+def test_an_old_version_in_a_new_market_is_withheld_too():
+    assert _look(DECISIVE, "nl")["r1"][RANK] == HELD
+    assert _look(DECISIVE, "de")["r1"][RANK] == "BAR MET"
+
+
+def test_the_family_and_its_thresholds_do_not_depend_on_coverage():
+    """Clause 2: the same P&L gives the same family whether it is covered or
+    not. "nl" is not a market of the ratification, so there all of it is."""
+    rows = ladder(RANK, PERS, WEEK, CLIM)
+    old, new = _look(rows, "de"), _look(rows, "nl")
+    booked = ("rule", "a", "b", "eligible", "p_eff", "threshold", "significant")
+    assert [[c[f] for f in booked] for c in old["comparisons"]] == \
+           [[c[f] for f in booked] for c in new["comparisons"]]
+    assert old["k"] == new["k"] > 1 and old["r1_booked"] == new["r1_booked"] == [RANK]
+    assert [c["decides"] for c in old["comparisons"]] == [c["significant"] for c in old["comparisons"]]
+    assert not any(c["decides"] for c in new["comparisons"])
+
+
+def test_a_covered_comparison_leaves_the_others_as_they_were():
+    rows = ladder(NEW, RANK, PERS)
+    look = _look(rows)
+    assert look["r1"] == {NEW: HELD, RANK: "BAR MET"}
+    # clause 2: equal p_eff is ordered by (A, B) whether or not a side is covered
+    order = sorted((c for c in look["comparisons"] if c["eligible"]), key=lambda c: c["threshold"])
+    assert [(c["a"], c["b"]) for c in order[:3]] == [(NEW, PERS), (NEW, RANK), (RANK, PERS)]
+    assert comp(look, "R1", RANK, PERS)["decides"] and not comp(look, "R7", NEW, RANK)["decides"]
+
+
+def test_a_covered_result_that_misses_the_booked_bar_is_not_called_withheld():
+    look = _look(head_to_head(NEW, PERS, 16, 14))
+    assert look["r1"][NEW] == "sign test not met" and not look["r1_booked"]
+    assert comp(look, "R1", NEW, PERS)["withheld"] is None
+    text = "\n".join(cs.render_decision("de", look, None))
+    assert "-> not significant" in text and "WITHHELD" not in text
+    # it wins the sign test by a little and loses pooled capture by a lot
+    rows = head_to_head(NEW, PERS, 40, 0, win_by=1.0) + head_to_head(NEW, PERS, 0, 5, day0=40, win_by=45.0)
+    assert _look(rows)["r1"][NEW] == "sign test met, pooled capture below the primary's: bar not met"
+    assert not _look(rows)["r1_booked"]
+
+
+@pytest.mark.parametrize("order, victim, want", [
+    ((PERS, WEEK, CLIM), CLIM, "DOMINATED"),          # nothing covered
+    ((PERS, CLIM, NEW), NEW, HELD),                   # the victim is new: both sides wait
+    ((PERS, NEW, CLIM), CLIM, HELD),                  # the only witness is new
+    ((PERS, NEW, WEEK, CLIM), CLIM, "DOMINATED"),     # another witness needs no check
+    ((PERS, NEW), NEW, "not dominated"),              # no witness: booked R7 is not met, so nothing waits
+    ((NEW, CLIM, PERS), CLIM, "not dominated"),       # the primary does not beat it: the same
+])
+def test_r7_needs_two_comparisons_that_decide(order, victim, want):
+    assert _look(ladder(*order))["r7"][victim] == want
+
+
+@pytest.mark.parametrize("order, note", [
+    ((RANK, NEW, PERS), "The operator may choose among: rankblend."),
+    ((NEW, "battery-2h2h-other", PERS), "None satisfies every applicable check, so none is promoted."),
+])
+def test_a_withheld_shadow_still_counts_as_a_second_winner(order, note):
+    """Clause 7: with two winners on booked P&L none is promoted automatically,
+    so one passing shadow is not promoted because the other was withheld."""
+    text = "\n".join(cs.render_decision("de", _look(ladder(*order)), None))
+    assert "none is promoted automatically (Amendment 2, clause 7)" in text and note in text
+    assert "The rules do not say" not in text
+    alone = "\n".join(cs.render_decision("de", _look(ladder(RANK, PERS, NEW)), None))
+    assert "R1 rankblend: BAR MET" in alone and "NOTE" not in alone
+
+
+def test_two_winners_that_are_not_covered_keep_amendment_1s_sentence():
+    """Clause 1: Amendment 2 changes nothing for them, whatever else is covered."""
+    text = "\n".join(cs.render_decision("de", _look(ladder(RANK, WEEK, PERS, NEW)), None))
+    assert ("  NOTE: more than one shadow meets R1 at this look. The rules do not say which is "
+            "promoted — that is the operator's decision.") in text.splitlines()
+    assert "Amendment 2" not in text
+
+
+def test_two_old_winners_over_a_new_primary_get_amendment_2s_note():
+    """The primary's side counts too: under a new primary every R1 is covered."""
+    rows = ladder(RANK, WEEK, PERS, version={PERS: "2"})
+    text = "\n".join(cs.render_decision("de", _look(rows, primary=f"{PERS}@v2"), None))
+    assert "None satisfies every applicable check, so none is promoted." in text
+    assert "The rules do not say" not in text
+
+
+@pytest.mark.parametrize("history", [
+    [{RANK, PERS}, {PERS}, {RANK, PERS}],                # it left and came back
+    [{RANK, PERS}, {PERS}, {RANK, PERS}, {PERS}],        # and was retired again: its rows remain
+], ids=["came back", "came back and left"])
+def test_an_old_version_registered_again_is_covered(monkeypatch, history):
+    """Clause 1: its registration is the later commit, so its comparisons wait
+    for the check. The others stay as they were, and so do other markets."""
+    listed = {("de", RANK), ("de", PERS)}
+    back = _back_again([{("de", s) for s in then} for then in history], listed)
+    assert back == {("de", RANK)}
+    rows = ladder(RANK, WEEK, PERS)
+    assert _look(rows)["r1"] == {RANK: "BAR MET", WEEK: "BAR MET"}
+    monkeypatch.setattr(cs, "REREGISTERED", frozenset(back))
+    assert _look(rows)["r1"] == {RANK: HELD, WEEK: "BAR MET"}
+    assert _look(rows, "gb")["r1"] == {RANK: "BAR MET", WEEK: "BAR MET"}
+
+
+def test_a_new_primary_without_a_settled_day_does_not_hide_the_confirmatory_verdict(monkeypatch, tmp_path, capsys):
+    """Clause 5 is decided on its own 90 days, whoever the primary is now."""
+    _cli(monkeypatch, tmp_path, {"es": head_to_head(CLIM, PERS, 90, 0, settled=BEFORE, start=AUG)}, markets=["es"])
+    assert cs.main(["--decision-look"]) == 0
+    verdict, = [x for x in capsys.readouterr().out.splitlines() if "confirmatory (clause 5)" in x]
+    assert "BAR MET — final" in verdict
+    monkeypatch.setattr(cs.loop, "STRATEGIES", [{"strategy": PERS, "strategy_version": "2"}])
+    assert cs.main(["--decision-look"]) == 0
+    out = capsys.readouterr().out
+    assert "the primary does not commit in this market" in out and verdict in out.splitlines()
+
+
+def test_only_an_absent_version_means_version_1():
+    assert cs.strategy_id({"strategy": RANK}) == cs.strategy_id({"strategy": RANK, "strategy_version": "1"}) == RANK
+    assert cs.strategy_id({"strategy": RANK, "strategy_version": "0"}) == f"{RANK}@v0"
+    for bad in (0, 1, "", " ", " 1", None, True):
+        with pytest.raises(ValueError, match="strategy_version"):
+            cs.strategy_id({"strategy": RANK, "strategy_version": bad})
+
+
+@pytest.mark.parametrize("bad", [0, "", None])
+@pytest.mark.parametrize("argv", [["--decision-look"], [], [RANK, PERS, "--market", "de"]])
+def test_an_invalid_version_stops_before_any_market_is_shown(monkeypatch, tmp_path, capsys, bad, argv):
+    """The bad row is in the second market: nothing of the first is printed."""
+    broken = [*DECISIVE, {**DECISIVE[0], "strategy_version": bad}]
+    _cli(monkeypatch, tmp_path, {"de": DECISIVE, "gb": broken}, markets=["de", "gb"])
+    if "--market" in argv:
+        _cli(monkeypatch, tmp_path, {"de": broken}, markets=["de"])
+    assert cs.main(argv) == 2
+    out = capsys.readouterr().out
+    assert out.startswith("NO VERDICT: ") and "strategy_version" in out and len(out.splitlines()) == 1
+
+
+def test_an_invalid_version_on_a_row_without_a_pnl_stops_it_too(monkeypatch, tmp_path, capsys):
+    unsettled = {k: v for k, v in DECISIVE[0].items() if k != "pnl_eur"}
+    _cli(monkeypatch, tmp_path, {"de": [*DECISIVE, {**unsettled, "strategy_version": None}]}, markets=["de"])
+    for argv in (["--decision-look"], [], [RANK, PERS, "--market", "de"]):
+        assert cs.main(argv) == 2
+        assert capsys.readouterr().out.startswith("NO VERDICT: ")
+
+
+LATER, CUT = "2027-02-10T16:00:00+00:00", "2027-02-01T00:00:00+00:00"
+
+
+@pytest.mark.parametrize("argv", [["--decision-look"], [], [RANK, PERS, "--market", "es"]])
+def test_a_row_settled_after_the_look_never_changes_its_replay(monkeypatch, tmp_path, capsys, argv):
+    """The referee replays a look with --as-of. An invalid row, or a strategy
+    that is new since, must not stop that replay or add a line to it; a look
+    that includes the invalid row refuses."""
+    es = DECISIVE + head_to_head(CLIM, PERS, 60, 30, settled=BEFORE, start=AUG)
+    _cli(monkeypatch, tmp_path, {"es": es}, markets=["es"])
+    assert cs.main([*argv, "--as-of", CUT]) == 0
+    first = capsys.readouterr().out
+    new = row(day(70), NEW, 10.0, settled=LATER)
+    broken = {**row(day(71), RANK, 10.0, settled=LATER), "strategy_version": None}
+    _cli(monkeypatch, tmp_path, {"es": [*es, new, broken]}, markets=["es"])
+    assert cs.main([*argv, "--as-of", CUT]) == 0
+    assert capsys.readouterr().out == first
+    for included in ([], ["--as-of", LATER]):
+        assert cs.main([*argv, *included]) == 2
+        assert capsys.readouterr().out.startswith("NO VERDICT: ")
+
+
+def test_the_functions_a_replay_calls_apply_the_cutoff_before_they_read_a_version():
+    broken = {**row(day(71), RANK, 10.0, settled=LATER), "strategy_version": None}
+    rows, cut = [*DECISIVE, broken], cs._parse_instant(CUT)
+    assert cs.pair(rows, RANK, PERS, as_of=cut) == cs.pair(DECISIVE, RANK, PERS, as_of=cut)
+    assert _look(rows, as_of=cut) == _look(DECISIVE, as_of=cut)
+    assert cs.confirmatory_look(rows, cal_valid(), as_of=cut) == cs.confirmatory_look(DECISIVE, cal_valid(), as_of=cut)
+    undated = [{k: v for k, v in r.items() if k != "settled_at"} for r in DECISIVE]
+    assert cs.pair(undated, RANK, PERS, as_of=cut)["n"] == 30        # a row with no time still counts, as before
+    for replay in (lambda: cs.pair(rows, RANK, PERS), lambda: _look(rows)):
+        with pytest.raises(ValueError, match="strategy_version"):
+            replay()
+
+
+def test_a_version_2_is_its_own_strategy_and_may_be_the_primary(monkeypatch):
+    """The primary was read without its version: with a version 2 registered as
+    primary, the look would still have compared against version 1."""
+    both = ladder(PERS, CLIM) + [row(day(i), PERS, 120.0, version="2") for i in range(60)]
+    look = _look(both)
+    assert look["primary"] == PERS and look["r1"][f"{PERS}@v2"] == HELD
+    monkeypatch.setattr(cs.loop, "STRATEGIES", [{"strategy": PERS, "strategy_version": "2"}])
+    assert cs.primary_strategy() == f"{PERS}@v2"
+    look = _look(both)
+    assert look["primary"] == f"{PERS}@v2" and look["r7"][CLIM] == HELD
+    assert set(look["shadows"]) == {PERS, CLIM}
+
+
+# ---- a version of the list never leaves the panel and comes back ------------------
+
+BEFORE_RATIFICATION = "8b4e47abd5887dde7ce06ef1c54b70d7edb35402"   # the last commit on main before it
+_PRINT_PANEL = ("import sys; sys.path.insert(0, sys.argv[1]); from talea import loop; "
+                "from talea.markets import MARKETS\n"
+                "for m in MARKETS:\n"
+                "    for s in loop.STRATEGIES: print(m, s['strategy'], s['strategy_version'])")
+
+
+def _back_again(history: list[set], listed) -> set:
+    """What `listed` holds that was absent at one point of `history` (oldest
+    first) and present at a later one, whether or not it was retired again."""
+    back, gone = set(), set()
+    for then in history:
+        back |= gone & then & set(listed)
+        gone |= set(listed) - then
+    return back
+
+
+def test_a_name_that_left_and_came_back_is_found():
+    a, b, new = ("de", RANK), ("de", WEEK), ("nl", RANK)
+    assert _back_again([{a, b}, {b}, {a, b}], {a, b}) == {a}
+    assert _back_again([{a, b}, {b}, {a, b}, {b}], {a, b}) == {a}      # and retired again
+    assert _back_again([{a, b}, {b}], {a, b}) == set()                 # retired, and still gone
+    assert _back_again([{a}, {a, new}], {a}) == set()                  # new, so covered anyway
+    assert _back_again([{a}, {a}], {a}) == set()
+
+
+def test_the_reviewed_set_of_versions_registered_again_is_what_main_shows(tmp_path):
+    """Amendment 2, clause 1: "registered" is the commit that adds a version to a
+    market's panel. One taken out and added again after the ratification is
+    registered after it, yet the list calls it old, so REREGISTERED must name it
+    or its comparisons would skip the check. This replays the panel at every
+    commit of main since then that touched src/talea. It assumes what is true
+    today: one shared panel, loop.STRATEGIES, for every market. A past commit
+    that cannot be imported fails here and goes to the operator; it is never
+    skipped."""
+    root = private_file("PRIVATE-REPO").parent
+
+    def git(*args, **k):
+        return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, **k).stdout
+
+    assert git("rev-parse", "--is-shallow-repository", text=True).strip() == "false", (
+        "a shallow clone hides commits of main: fetch the whole history")
+
+    def registered(src: Path) -> set:
+        out = subprocess.run([sys.executable, "-B", "-c", _PRINT_PANEL, str(src)], check=True,
+                             capture_output=True, text=True, cwd=tmp_path).stdout
+        return {(m, cs.strategy_id({"strategy": s, "strategy_version": v}))
+                for m, s, v in map(str.split, out.splitlines())}
+    since = git("log", "--first-parent", "--reverse", "--format=%H", f"{BEFORE_RATIFICATION}..HEAD", "--",
+                "src/talea", text=True).split()
+    history = []
+    for commit in [BEFORE_RATIFICATION, *since]:
+        (tmp_path / commit).mkdir()
+        subprocess.run(["tar", "-x", "-C", str(tmp_path / commit)], check=True,
+                       input=git("archive", commit, "src/talea"))
+        history.append(registered(tmp_path / commit / "src"))
+    history.append(registered(root / "src"))
+    assert history[0] == cs.AT_RATIFICATION
+    assert _back_again(history, cs.AT_RATIFICATION) == cs.REREGISTERED, (
+        "REREGISTERED must hold exactly what left the panel after the ratification and came back")

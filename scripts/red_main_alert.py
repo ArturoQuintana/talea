@@ -116,8 +116,12 @@ fault path), never a guess. A workflow is STOPPED
 when GitHub shows it in any state but `active`, has no workflow for its file,
 or when its newest scheduled run (by created_at, in any status: a queued run
 means the schedule fired) is older than its THRESHOLD: the longest interval
-between its cron slots plus SCHEDULE_SLACK (16 h; GitHub starts our scheduled
-runs 4 to 10 hours late). The clock starts no earlier than the time GitHub
+between its cron slots plus SCHEDULE_SLACK (16 h; GitHub has started our
+scheduled runs from minutes to more than 14 hours late). Before a stop is told
+for age, the list of all runs is read too, and the newer scheduled run counts:
+on 2026-12-27 GitHub's filtered list was days old for two runs 18 seconds apart.
+The second list is read only to its newest 100 runs. If both lists are out of
+date at once, the alarm is false. The clock starts no earlier than the time GitHub
 registered the workflow, so a new one is not judged before its first window.
 One issue, "A scheduled workflow has stopped running", lists every stopped
 workflow; its body ends with the line "Stopped: <names>", the set last told.
@@ -167,6 +171,7 @@ import json
 import os
 import re
 import smtplib
+import ssl
 import sys
 import urllib.error
 import urllib.request
@@ -383,6 +388,32 @@ TOKEN_ROUTE = Target(
     "successful run sends a check-and-close request.",
     by_attempt=True, commit_word="triggering commit",
     commit_note="the run log's \"main at\" line names the commit judged, if the run got that far")
+
+
+def _hc_routing(slug: str, name: str, check: str) -> Target:
+    """The healthchecks routing detector of one market (register T-53;
+    scripts/hc_routing.py), placed by attempt: the manual close."""
+    return Target(
+        f"hc-routing-{slug}.yml", f"{name}'s healthchecks routing is red", f"{name} healthchecks routing",
+        "on main", f"{name}'s healthchecks routing check", f"hc routing {slug}",
+        f"Red means the newest {name} receipt's dead-man ping was not shown to reach {check}, or "
+        "the drill check talea-alert-drill was not paused with manual_resume off, or the run could "
+        "not judge; the run log's hc-routing lines are the authority: MISSED (no ping on the "
+        "pinned check within ten minutes of the push), NOT LIVE (its status neither \"up\" nor \"grace\"), NO "
+        "EVIDENCE (no qualifying push in 26 hours), DRILL ACTIVE, or INCONCLUSIVE. Do the "
+        "readback (S13/S14: the check named, its Last ping against the push time), then check "
+        f"the writer's secret. red-main never closes this issue: a person checks a later green "
+        f"run of this workflow (a fresh OK of {check} and of the drill) and closes it. A fresh "
+        f"check is `gh workflow run hc-routing-{slug}.yml --ref main`, never Re-run. Runs are "
+        "placed in time by their latest attempt's start. The commit named here is the one that "
+        "triggered the run; the check judges main as it is when it runs.",
+        by_attempt=True, commit_word="triggering commit",
+        commit_note="the run log's \"main at\" line names the main judged and its verdict line the "
+                    "receipt's push, if the run got that far")
+
+
+HC_ROUTING_JP = _hc_routing("jp", "JP", "talea-jp-receipt")
+HC_ROUTING_ERCOT = _hc_routing("ercot", "ERCOT", "talea-ercot-receipt")
 SCHEDULES = Target(
     "(every scheduled workflow)", "A scheduled workflow has stopped running",
     "scheduled workflows", "", "A scheduled workflow", "schedules",
@@ -392,7 +423,8 @@ SCHEDULES = Target(
 TARGETS = {"ci": CI, "mirror-verify": MIRROR_VERIFY, "liveness": LIVENESS, "freshness": FRESHNESS,
            "push-times": PUSH_TIMES, "schedules": SCHEDULES, "write-gap": WRITE_GAP,
            "stamp-margin": STAMP_MARGIN, "provenance": PROVENANCE, "kicker": KICKER,
-           "ercot-kicker": ERCOT_KICKER, "token-route": TOKEN_ROUTE}
+           "ercot-kicker": ERCOT_KICKER, "token-route": TOKEN_ROUTE,
+           "hc-routing-jp": HC_ROUTING_JP, "hc-routing-ercot": HC_ROUTING_ERCOT}
 
 TITLE = CI.title
 DRILL_TITLE = "[DRILL] CI is red on main — delivery test"
@@ -1020,6 +1052,12 @@ class GitHub:
         runs = got["workflow_runs"]
         return runs[0] if runs else None
 
+    def newest_scheduled_in_all_runs(self, file: str, repo: str | None = None) -> dict | None:
+        """The same, looked for in the newest 100 runs of every kind."""
+        got = self._read(f"/actions/workflows/{file}/runs?per_page={PER_PAGE}", repo) or {}
+        return max((r for r in got.get("workflow_runs", []) if r["event"] == "schedule"),
+                   key=lambda r: _at(r["created_at"]), default=None)
+
     def issue_comments(self, number: int, max_pages: int = 20) -> list[dict]:
         """Every comment of the issue, oldest first, page by page to the end;
         a listing cut at `max_pages` raises HistoryCut."""
@@ -1094,9 +1132,22 @@ def send(msg: EmailMessage, *, user: str, password: str, _smtp=smtplib.SMTP) -> 
     while accepting others). A refusal of every recipient raises."""
     # 587 + STARTTLS, the same path the server's digest uses.
     with _smtp("smtp.gmail.com", 587, timeout=30) as s:
-        s.starttls()
+        s.starttls(context=ssl.create_default_context())   # without it, no certificate or name check
         s.login(user, password)
         return s.send_message(msg) or {}
+
+
+def _mail_error(exc: Exception) -> str:
+    """What a log may say of a failed email: the exception's class and the
+    server's numbers. Never its text, which can hold an address."""
+    try:
+        if isinstance(exc, smtplib.SMTPRecipientsRefused):
+            codes = [int(code) for code, _ in exc.recipients.values()]
+        else:
+            codes = [int(exc.smtp_code)] if hasattr(exc, "smtp_code") else []
+    except Exception:           # noqa: BLE001 — a malformed answer has no number to show
+        codes = []
+    return type(exc).__name__ + (f" (SMTP codes {codes})" if codes else "")
 
 
 def notify(kind: str, facts: dict, env: dict, *, required: bool = False,
@@ -1120,7 +1171,7 @@ def notify(kind: str, facts: dict, env: dict, *, required: bool = False,
         refused = send(build_email(kind, facts, sender=user, to=to, target=target),
                        user=user, password=password, _smtp=_smtp)
     except Exception as exc:  # noqa: BLE001 — report it; the issue is already filed
-        print(f"[red-main] EMAIL-FAILED ({kind}): {type(exc).__name__}: {str(exc)[:160]}")
+        print(f"[red-main] EMAIL-FAILED ({kind}): {_mail_error(exc)}")
         return False
     operator = {a.lower() for _, a in getaddresses([to]) if a}
     if any(str(k).lower() in operator for k in refused):
@@ -2150,6 +2201,21 @@ def run_schedules(gh: GitHub, env: dict, *, event: str, root: Path, mirror_repo:
             unread.append(f"{w.key} ({type(exc).__name__})")
             continue
         why = judge(w, info, newest, now)
+        if why and info is not None and info.get("state") == "active":
+            # Stopped by age: GitHub's filtered list has been served days old
+            # (2026-12-27). A newer run in either list shows the schedule fired.
+            newer = False
+            try:
+                other = gh.newest_scheduled_in_all_runs(w.file, w.repo)
+                if other and (newest is None or _at(other["created_at"]) > _at(newest["created_at"])):
+                    newer, again = True, judge(w, info, other, now)
+            except Exception as exc:  # noqa: BLE001 — the first answer stands
+                print(f"[red-main] schedules: {w.key}: the list of all runs could not be used "
+                      f"({type(exc).__name__})")
+            if newer:
+                print(f"[red-main] schedules: {w.key}: GitHub's list of scheduled runs was out of date "
+                      f"(it said {newest['created_at'] if newest else 'none'})")
+                newest, why = other, again
         print(f"[red-main] schedules: {w.key}: "
               + (f"STOPPED — {why}" if why else
                  f"running (newest scheduled run {newest['created_at'] if newest else 'none yet'}; "

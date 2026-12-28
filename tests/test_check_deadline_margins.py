@@ -851,6 +851,7 @@ def test_without_a_list_or_a_date_the_email_says_so(items, label, subject_end, s
 class _SMTP:
     sent: list = []
     refuse: dict = {}
+    calls: list = []
 
     def __init__(self, host, port, timeout):
         assert (host, port) == ("smtp.gmail.com", 587)
@@ -863,9 +864,10 @@ class _SMTP:
 
     def starttls(self, context=None):
         _SMTP.context = context
+        _SMTP.calls.append("starttls")
 
     def login(self, user, password):
-        self.user = user
+        _SMTP.calls.append("login")
 
     def send_message(self, msg):
         _SMTP.sent.append(msg)
@@ -882,7 +884,7 @@ def test_the_email_goes_from_the_alert_account_with_its_copy(tmp_path, monkeypat
     for k, v in {**ENV, "ALERT_SMTP_USER": "alerts@example.test", "ALERT_SMTP_PASSWORD": "pw",
                  "ALERT_EMAIL_TO": "op@example.test"}.items():
         monkeypatch.setenv(k, v)
-    _SMTP.sent, _SMTP.refuse = [], {}
+    _SMTP.sent, _SMTP.refuse, _SMTP.calls = [], {}, []
     assert tem.main(_files(tmp_path), _smtp=_SMTP) == 0
     msg = _SMTP.sent[-1]
     assert (msg["From"], msg["To"], msg["Cc"]) == ("alerts@example.test", "op@example.test", "alerts@example.test")
@@ -893,6 +895,7 @@ def test_the_email_goes_from_the_alert_account_with_its_copy(tmp_path, monkeypat
     import ssl
     ctx = _SMTP.context
     assert isinstance(ctx, ssl.SSLContext) and ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+    assert _SMTP.calls == ["starttls", "login"]
 
 
 def test_missing_settings_or_a_refused_operator_fail_and_print_no_address(tmp_path, monkeypatch, capsys):

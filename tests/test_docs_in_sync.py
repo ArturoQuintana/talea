@@ -8,6 +8,7 @@ canonical doc, not that prose is worded a particular way. Live numbers are NOT
 checked here — those belong in the ledger/status/dashboard, never frozen in a
 doc."""
 import functools
+import itertools
 import re
 import shutil
 import subprocess
@@ -174,10 +175,11 @@ def test_system_map_deadline_table_matches_the_registry():
     run instead of only the quarterly constitutional auditor. Asserts the table lists
     EXACTLY the registered markets, and that each row's visibility, clock-guard cutoff
     (deadline_hour + tz label), local zone, and writer match the registry. The rest of
-    the map (schedule / topology / flow / cloud-routine crons) stays auditor-guarded —
-    those sources are not machine-readable in this repo, so generation can't cover them."""
+    the map (topology, one server run, invariants) stays auditor-guarded. Its schedule,
+    routines and secrets were cut (register T-32): copies of facts kept elsewhere, they
+    were where nearly every wrong line was."""
     html = _private_text("docs/system-map.html")
-    section = html.split("Markets — publication deadlines", 1)[1].split("Schedule —", 1)[0]
+    section = html.split("Markets — publication deadlines", 1)[1].split("Invariants and where the rest is kept", 1)[0]
     market_rows = {}
     for inner in re.findall(r"<tr>(.*?)</tr>", section, re.S):
         m = re.match(r"\s*<td>([A-Z]{2,6}) ·", inner)   # data rows only (header uses <th>)
@@ -198,33 +200,42 @@ def test_system_map_deadline_table_matches_the_registry():
         assert str(m.tz) in row, f"{slug}: local zone must be {m.tz}"
 
 
+def _routine_inventory_problems(files, readme, infra):
+    """What disagrees between the routine mirrors on disk ({stem: text}), the README's
+    inventory table and one-shot sentence, and INFRA.md's MIRRORS and one-shot lists."""
+    prompted = {stem for stem, text in files.items() if re.search(r"^## Prompt\b", text, re.M)}
+    link = r"\[([\w-]+)\.md\]\(\1\.md\)"
+    rows = {m.group(1) for line in readme.splitlines() if line.startswith("| ")
+            for m in re.finditer(link, line)}
+    once = set(re.findall(r"mirrored in " + link, readme))
+    standing = re.search(r"\(MIRRORS:(.*?)\)", infra, re.S)
+    one_shot = re.search(r"One-shot routines \(now: ([\w-]+(?:, [\w-]*[a-z][\w-]*)*)", infra)
+    infra_rows = set(re.findall(r"[\w-]+", standing.group(1))) if standing else set()
+    infra_once = set(one_shot.group(1).split(", ")) if one_shot else set()
+    checks = {"on disk with a prompt, against the README": (prompted, rows | once),
+              "the README's table, against INFRA.md's MIRRORS": (rows, infra_rows),
+              "the README's one-shots, against INFRA.md's": (once, infra_once)}
+    return [f"{what}: {sorted(a ^ b)}" for what, (a, b) in checks.items() if a != b]
+
+
 def test_enumerating_docs_list_every_routine_mirror():
-    """Enumeration drift (recurring — hit 3x over 2026-08-30..09-02): adding a
-    cloud routine + its docs/routines/ mirror WITHOUT updating the docs that
-    ENUMERATE the routines left them stale (INFRA.md said "SEVEN" and omitted 3
-    resolvers; docs/system-map.html's stat tile read 7). The set of routine
-    MIRRORS (docs/routines/*.md files carrying a '## Prompt (verbatim)' block) is
-    the single source of truth; every enumerating doc must agree with it. This
-    converts "I forgot to update the count" from a recurring agent-session catch
-    into a CI failure — so it's machinery-caught before commit, not an escape."""
+    """Enumeration drift (hit 3x over 2026-08-30..09-02: INFRA.md said "SEVEN" and
+    omitted 3 resolvers). The mirrors with a prompt, the README's inventory and
+    INFRA.md's lists must name exactly the same routines, both ways: a deleted mirror
+    fails as a forgotten entry does, and `auditor` is not found inside `infra-auditor`."""
     routines = private_file("docs/routines")
-    mirrors = [p for p in sorted(routines.glob("*.md"))
-               if "## Prompt (verbatim)" in p.read_text()]
-    assert len(mirrors) >= 5, "expected the standing routine mirrors to be present"
-    infra = _private_text("INFRA.md")
-    readme = (routines / "README.md").read_text()
-    for p in mirrors:
-        assert p.stem in infra, (
-            f"routine mirror {p.stem!r} is not named in INFRA.md's cloud-routines "
-            f"map — update the MIRRORS list + the count when you add/remove a routine")
-        assert p.stem in readme, (
-            f"routine mirror {p.stem!r} is not named in docs/routines/README.md")
-    smap = _private_text("docs/system-map.html")
-    m = re.search(r'<div class="n">(\d+)</div><div class="l">standing routines', smap)
-    assert m, "docs/system-map.html must carry a '<n> standing routines' stat tile"
-    assert int(m.group(1)) == len(mirrors), (
-        f"system-map stat tile says {m.group(1)} standing routines but there are "
-        f"{len(mirrors)} routine mirrors — update the tile AND add the schedule row")
+    files = {p.stem: p.read_text() for p in routines.glob("*.md") if p.stem != "README"}
+    readme, infra = (routines / "README.md").read_text(), _private_text("INFRA.md")
+    assert not _routine_inventory_problems(files, readme, infra)
+    # the guard must fail the ways the drift happens
+    gone = {k: v for k, v in files.items() if k != "infra-resolver"}
+    assert _routine_inventory_problems(gone, readme, infra)                     # a deleted mirror
+    bare = {**files, "auditor": files["auditor"].replace("## Prompt", "## Text")}
+    assert _routine_inventory_problems(bare, readme, infra)                     # its heading lost
+    assert _routine_inventory_problems({**files, "new-one": "## Prompt\n"}, readme, infra)
+    unlisted = infra.replace("\n      auditor, resolver,", "\n      resolver,")
+    assert unlisted != infra and _routine_inventory_problems(files, readme, unlisted)
+    assert _routine_inventory_problems(files, readme, infra.replace("(now: winter-v2-gate", "(now: none"))
 
 
 def test_incident_escape_tally_matches_the_table():
@@ -898,6 +909,124 @@ def test_policy_carries_amendment_1_as_ratified():
     assert "STATUS: RATIFIED" in prop and "NOT IN FORCE" not in prop
 
 
+def test_policy_carries_amendment_2_as_ratified():
+    """Amendment 2 (ratified by the user in writing 2026-12-27, register D-01).
+    The clauses are pinned by hash, line wrapping ignored: they are a
+    pre-registration, so any change of wording is a new ratification. CLAUDE.md
+    and the public extract must carry the same instant, because it decides
+    which strategy versions the check covers."""
+    import hashlib
+    pol = _private_text("docs/multiple-comparisons-policy.md")
+    amend = pol.split("## Amendment 2 — ", 1)[1]
+    assert "D-01: ratify Amendment 2 as written" in amend
+    section = amend.split("### Text as ratified\n", 1)[1].split("\n#", 1)[0]
+    lines = [l for l in section.splitlines() if l.strip()]
+    # Markdown would render an unquoted line after a clause as part of the quote
+    assert all(l.startswith(">") for l in lines), "unquoted text inside the ratified block"
+    quoted = [l[1:] for l in lines]
+    clauses = re.sub(r"\s+", " ", "\n".join(quoted)).strip()
+    assert hashlib.sha256(clauses.encode()).hexdigest() == (
+        "4298b332a4b5dd5d3c0ac21348ea1746652925af0320fd681924f980cc32c55b"), (
+        "Amendment 2's ratified clauses changed; only the user can amend them")
+    for name, text in (("policy", amend), ("CLAUDE.md", _private_text("CLAUDE.md")),
+                       ("GOVERNANCE.md", (ROOT / "GOVERNANCE.md").read_text())):
+        assert "Amendment 2" in text and "2026-12-27T18:46:41Z" in text, \
+            f"{name} lost Amendment 2 or its ratification instant"
+    assert amend.startswith("the executable-P&L check (IN FORCE)")
+    assert amend.count("2026-12-27T18:46:41Z") == 2, "the policy gives two different ratification instants"
+    assert "ES, DE, GB, ERCOT, IT, PT, FR and JP." in " ".join(amend.split())
+    assert "*(Decided 2026-12-27: Amendment 2, the last section." in pol
+    claude = " ".join(_private_text("CLAUDE.md").split("by Amendment 2 to that policy", 1)[1]
+                      .split("\n## ", 1)[0].split())
+    for text in ("2026-12-27T18:46:41Z", "D-01: ratify Amendment 2 as written",
+                 "registered in that market after that instant",
+                 ">=30 non-tied days, p_eff at or below that comparison's own booked threshold",
+                 "executable total not below the primary's",
+                 "can only withhold a decision, never cause one",
+                 "none is promoted automatically, even if only one passes the check",
+                 "No decision may rely on a covered comparison"):
+        assert text in claude, f"CLAUDE.md's summary of Amendment 2 lost: {text!r}"
+    assert hashlib.sha256(claude.encode()).hexdigest() == (
+        "e3e11f63e9f0d28bddc049efdbc268154abe10d1b01e6b0779e35da25cb6770d"), (
+        "CLAUDE.md's Amendment 2 paragraph changed: compare it with the ratified clauses first")
+    rows = _private_text("docs/open-decisions.md")
+    assert "| D-01 | 2026-10-01 | CLOSED |" in rows
+    assert "| T-57 |" in rows, "CLAUDE.md sends readers to register row T-57"
+
+
+def test_public_extract_states_amendment_2s_check():
+    """Found in review 2026-12-27: the ratified clauses are private, so an outside reader
+    has only GOVERNANCE.md, and a changed number or a lost exception there went
+    unnoticed. Each phrase is looked for inside the Amendment 2 section only:
+    Amendment 1 also says "at least 30 non-tied days". Runs on the mirror too."""
+    import hashlib
+    gov = (ROOT / "GOVERNANCE.md").read_text()
+    section = gov.split("**Amendment 2** (", 1)[1].split("**Reporting note", 1)[0]
+    section = " ".join(section.split())
+    needed = {
+        "scope": "at least one strategy version was registered in that market after that instant",
+        "what registered means": "the commit on the project's main branch that adds the version to that market's panel",
+        "booked Holm order": "The family, the Holm order and every threshold are computed on booked P&L alone",
+        "the tie-break": 'by strategy identifiers, ascending: for "A beats B", by A, then by B',
+        "no rounding": "Daily values and totals are not rounded",
+        "an executable tie": "the absolute value of A minus B, rounded to cents, is below 0.01",
+        "the owner's limit": "may choose only among those that satisfy every applicable check",
+        "no freed alpha": "a failed check frees no alpha",
+        "booked ties count": "days tied on booked P&L included",
+        "the minimum": "at least 30 non-tied days on executable P&L",
+        "the threshold": "`p_eff` at or below that comparison's own booked threshold",
+        "the promotion total": "an executable total not below the primary's",
+        "the same other shadow": "the same other shadow beats S",
+        "veto only": "It can only withhold a decision, never cause one",
+        "several shadows": "none is promoted automatically, even if only one passes the check",
+        "none qualifies": "if none does, none is promoted",
+        "not computable": "no decision may rely on that comparison",
+    }
+    missing = [what for what, text in needed.items() if text not in section]
+    assert not missing, f"GOVERNANCE.md's Amendment 2 does not state: {missing}"
+    # Phrases cannot catch every omission, so the whole section is pinned too:
+    # change it only after comparing it with the ratified clauses, point by point.
+    assert hashlib.sha256(section.encode()).hexdigest() == (
+        "2297fa89a429f3cbf8cb1ae1378e5385723e242cd4ac0f47ca1ca0f11d992d36")
+    verify = " ".join((ROOT / "VERIFY.md").read_text().split())
+    assert "can withhold a decision, never cause one (GOVERNANCE.md, Amendment 2)" in verify
+    assert ("It does not cover comparisons among versions already registered in that market at the "
+            "ratification, which include every row of the table above; the same version added to "
+            "another market later would be covered there.") in verify
+
+
+def test_verify_md_states_the_decision_rules_whole():
+    """Two planted faults changed "daily-reset" to "continuous" and "registered after" to
+    "registered before" in this public paragraph, and no test failed. It is pinned whole:
+    change it only with the policy it summarises (Amendment 2)."""
+    text = (ROOT / "VERIFY.md").read_text()
+    m = re.search(r"^- \*\*Decision rules:\*\*(.*?)(?=^- |^#|\Z)", text, re.M | re.S)
+    assert m, "VERIFY.md lost its 'Decision rules' paragraph"
+    assert " ".join(m.group(1).split()) == (
+        "the pre-registered comparisons and promotion rules are decided on the booked P&L. "
+        "Since 2026-12-27 a comparison that involves a strategy version registered after that "
+        "date's ratification must also hold on the daily-reset executable P&L; that check can "
+        "withhold a decision, never cause one (GOVERNANCE.md, Amendment 2). It does not cover "
+        "comparisons among versions already registered in that market at the ratification, "
+        "which include every row of the table above; the same version added to another market "
+        "later would be covered there.")
+
+
+def test_amendment_2_covers_nothing_registered_at_ratification():
+    """Amendment 2 covers a comparison once a strategy version is registered in
+    a market after 2026-12-27T18:46:41Z, and then needs a reviewed tool before
+    that comparison's first decision look (register T-57). These are the panel
+    and the markets as they stood at ratification. If this fails, a covered
+    registration is being added: do not just extend the lists. Build the tool
+    first, or show in the PR that it will exist before the first look. All markets
+    share one panel today; a change that gives a market its own must extend this.
+    Retiring a strategy or a market fails here too: then only drop its name."""
+    panel = {(s["strategy"], s["strategy_version"]) for s in STRATEGIES}
+    assert panel == {("battery-2h2h-persistence", "1"), ("battery-2h2h-climatology", "1"),
+                     ("battery-2h2h-rankblend", "1"), ("battery-2h2h-weekly", "1")}
+    assert set(MARKETS) == {"es", "de", "gb", "ercot", "it", "pt", "fr", "jp"}
+
+
 _UNMIRRORED = re.compile(r"not mirrored|no mirror|unverified", re.IGNORECASE)
 
 
@@ -960,3 +1089,92 @@ def test_no_doc_calls_a_mirrored_routine_unmirrored():
     # a mirrored routine named without the claim passes
     assert not _stale_unmirrored_claims(
         {"x": "the winter v2 gate is mirrored in docs/routines/winter-v2-gate.md"}, mirrors)
+
+
+# ---- T-17: the server ticks three times a day (11:00, 12:30 and 17:00 Madrid) ----
+
+# The comments T-17 named (eng's; CLAUDE.md's line went through its own pull
+# request). Each must give the schedule as ONE phrase, the three times with the
+# Madrid zone, read across comment line breaks; and the old two-tick pair may
+# not come back anywhere in the code, the tools, the workflows or the deploy
+# files, written with "+", "/", "&", "," or "and", in any letter case, with the
+# zone after either time, wrapped or not ("between
+# 11:00 and 17:00" is a span, not a schedule, and is allowed).
+T17_COMMENTS = ["scripts/server_tick.sh", ".github/workflows/jp.yml", "deploy/com.talea.tick-fallback.plist"]
+THREE_TICKS = re.compile(r"11:00, 12:30 and 17:00 (?:Europe/)?Madrid")
+TWO_TICK = re.compile(
+    r"(?<!between )11:00(?: (?:Europe/)?Madrid)?,? ?(?:\+|/|&|,|and) ?17:00", re.I)
+_COMMENT_MARK = re.compile(r"^\s*(?:#+|<!--|-->|//)?\s*")
+
+
+def _flat(text: str) -> str:
+    """The text with each line's comment marker and indentation removed, the
+    lines joined and every run of blanks read as one space: a phrase wrapped
+    across comment lines, or typed with extra spaces, reads as one."""
+    return " ".join(" ".join(_COMMENT_MARK.sub("", line) for line in text.splitlines()).split())
+
+
+def _first_comment(text: str) -> str:
+    """The file's first comment and nothing else: the XML comment of a plist, or
+    the first unbroken run of whole-line "#" comments (not the "#!" line). A
+    schedule in a workflow's title, or in a later comment, is not in it."""
+    if text.startswith("<?xml"):
+        return text.split("<!--", 1)[1].split("-->", 1)[0]
+    lines = iter(text.splitlines())
+    first = next(line for line in lines if line.startswith("#") and not line.startswith("#!"))
+    return "\n".join([first, *itertools.takewhile(lambda line: line.startswith("#"), lines)])
+
+
+def _header_says_three_ticks(text: str) -> bool:
+    comment = _flat(_first_comment(text))
+    return bool(THREE_TICKS.search(comment)) and not TWO_TICK.search(comment)
+
+
+@pytest.mark.parametrize("path", T17_COMMENTS)
+def test_the_named_comments_give_the_server_s_three_ticks(path):
+    # the workflows and deploy/ are not in the public mirror's tree: private_file
+    # skips there by name, and must find them here
+    text = (ROOT / path).read_text() if path.startswith("scripts/") else private_file(path).read_text()
+    assert _header_says_three_ticks(text), (
+        f"{path}: its first comment must say \"11:00, 12:30 and 17:00 Madrid\" and no two-tick schedule")
+
+
+@pytest.mark.parametrize("text", [
+    "name: jp-tick (11:00, 12:30 and 17:00 Madrid)\n# runs before the gate\non: push\n",
+    "name: jp-tick # 11:00, 12:30 and 17:00 Madrid\n# runs before the gate\non: push\n",
+    "name: jp-tick\n# runs before the gate\non: push\n# 11:00, 12:30 and 17:00 Madrid\n",
+    '<?xml version="1.0"?>\n<!--\n runs before the gate\n-->\n<string>11:00, 12:30 and 17:00 Madrid</string>\n',
+])
+def test_a_schedule_outside_the_first_comment_does_not_count(text):
+    assert THREE_TICKS.search(_flat(text))
+    assert not _header_says_three_ticks(text)
+    good = text.replace("runs before the gate", "ticks at 11:00, 12:30 and 17:00 Madrid")
+    assert _header_says_three_ticks(good)
+    assert not _header_says_three_ticks(good.replace("ticks at", "was 11:00 + 17:00, now"))
+
+
+@pytest.mark.parametrize("bad", ["11:00 and\n# 17:00 Europe/Madrid", "11:00  and\n# 17:00", "11:00 and  \n#   17:00", "11:00 & 17:00", "11:00, 17:00",
+                                 "11:00 + 17:00", "11:00/17:00", "11:00 and 17:00", "11:00, and 17:00",
+                                 "11:00 Madrid and 17:00 Madrid", "11:00 Europe/Madrid, 17:00", "11:00 AND 17:00"])
+def test_the_two_tick_check_catches_each_spelling_wrapped_or_not(bad):
+    assert TWO_TICK.search(_flat("# ticks at " + bad))
+    assert not THREE_TICKS.search(_flat("# ticks at " + bad))
+
+
+@pytest.mark.parametrize("span", ["runs any time between 11:00 and 17:00 Madrid", "Between 11:00 and 17:00 it waits",
+                                  "Between\n# 11:00 and 17:00 it waits"])
+def test_a_span_between_two_times_is_not_a_schedule(span):
+    assert not TWO_TICK.search(_flat("# " + span))
+
+
+def test_no_two_tick_wording_comes_back_in_code_tools_workflows_or_deploy_files():
+    """The workflows are scanned in both trees (the mirror publishes its own
+    verify workflow there); deploy/ only here, where it exists."""
+    roots = [ROOT / "scripts", ROOT / "src", ROOT / "tools", ROOT / ".github" / "workflows"]
+    if is_private_repo():
+        roots.append(ROOT / "deploy")
+    found = [f"{p.relative_to(ROOT)}: {hit.group()!r}" for r in roots if r.exists() for p in sorted(r.rglob("*"))
+             if p.is_file() and p.suffix in {".py", ".sh", ".yml", ".yaml", ".plist", ".md", ".toml"}
+             and (hit := TWO_TICK.search(_flat(p.read_text(errors="replace"))))]
+    assert not found, (f"two-tick wording: {found}. The server ticks three times: write "
+                       "\"11:00, 12:30 and 17:00 Madrid\" (or \"between 11:00 and 17:00\" for a span)")

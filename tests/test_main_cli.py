@@ -5,6 +5,7 @@ otherwise fail silently in production (a mis-dispatched command, a swallowed
 push failure, a missing crosscheck alert)."""
 import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -205,6 +206,73 @@ def test_build_digest_crosscheck_alert_and_shadow_without_primary(monkeypatch, t
     assert "[DE public] primary does not commit here | climatology 1 days +5.00 | latest 2026-08-13" in body
 
 
+@pytest.mark.parametrize("log, now, alerts", [
+    (None, "2026-12-27T16:01:00+00:00", False),                             # no log at all
+    ("", "2026-12-27T16:01:00+00:00", False),                               # nothing in it
+    (["2026-11-01", "2026-11-08"], "2026-12-27T16:01:00+00:00", False),     # old lines only: quiet
+    (["2026-11-08", "2026-12-27"], "2026-12-27T16:01:00+00:00", True),      # the day it is written
+    (["2026-12-27"], "2027-01-03T11:00:04+00:00", True),                    # until the next Sunday run
+    (["2026-12-27"], "2027-01-03T12:00:04+01:00", True),                    # the same instant on another clock
+    (["2026-12-27"], "2027-01-03T11:00:05+00:00", False),                   # exactly 7 days: that run adds a line if it is still so
+    (["", ""], "2026-12-27T16:01:00+00:00", False),                         # blank lines only
+    (["2026-12-27", "not a time"], "2027-03-01T16:01:00+00:00", True),      # unreadable: say so
+])
+def test_the_digest_reports_a_new_line_in_the_ots_gap_log(monkeypatch, tmp_path, log, now, alerts):
+    """The weekly run writes Data/OTS-GAPS.log when a manifest was never
+    stamped, and until 2026-12-27 nothing read it. The file holds old lines, so
+    the alert is on a NEW one (under 7 days old), not on the file."""
+    from datetime import datetime
+    _seed(monkeypatch, tmp_path, ledger=[
+        {"target": "2026-08-13", "strategy": loop.STRATEGY, "strategy_version": V,
+         "pnl_eur": 10.0, "capture": 0.9, "tau": 0.9}])
+    monkeypatch.setattr(cli, "_liveness_rows", lambda now: [])     # no other alert
+    if log is not None:
+        (tmp_path / "OTS-GAPS.log").write_text("".join(
+            (f"{d}T11:00:05Z" if d[0] == "2" else d) + " unstamped ots manifest(s) found\n" if d else " \n"
+            for d in log))
+    subject, body = cli.build_digest(now=datetime.fromisoformat(now))
+    assert subject.startswith("ALERT") is alerts
+    assert ("OTS-GAPS.log has a new line" in body.splitlines()[0]) is alerts
+
+
+@pytest.mark.parametrize("spoil", ["not UTF-8", "a folder", "no permission"])
+def test_an_ots_gap_log_that_cannot_be_read_is_an_alert_and_the_digest_still_goes(monkeypatch, tmp_path, spoil):
+    """It stopped the whole email: the settlement and every other alert with it."""
+    from datetime import datetime
+    _seed(monkeypatch, tmp_path, ledger=[
+        {"target": "2026-08-13", "strategy": loop.STRATEGY, "strategy_version": V,
+         "pnl_eur": -10.0, "capture": 0.9, "tau": 0.9}])
+    monkeypatch.setattr(cli, "_liveness_rows", lambda now: [])
+    log = tmp_path / "OTS-GAPS.log"
+    if spoil == "a folder":
+        log.mkdir()
+    else:
+        log.write_bytes(b"2026-12-27T11:00:05Z planted" + b"\xff" * (spoil == "not UTF-8"))
+    if spoil == "no permission":
+        real = Path.read_text
+        def read_text(self, *a, **k):
+            if self == log:
+                raise PermissionError(13, "planted reason", str(self))
+            return real(self, *a, **k)
+        monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(cli, "_env", lambda k: {"ALERT_EMAIL_TO": "a@example.test", "ALERT_SMTP_PASSWORD": "pw"}.get(k))
+    sent = []
+    monkeypatch.setattr(cli, "_send_email", lambda to, pw, subject, body, smtp: sent.append((subject, body)))
+    cli.email_digest({"settled": [{"target": "2026-08-13"}]})
+    (subject, body), = sent
+    alerts = body.splitlines()[0]
+    assert subject.startswith("ALERT") and "losing day in latest settlement" in alerts
+    assert "OTS-GAPS.log cannot be read" in alerts and "has a new line" not in alerts
+    assert "planted" not in subject + body and str(tmp_path) not in body
+
+
+def test_the_digest_reads_the_line_the_weekly_run_writes():
+    """The writer and the reader agree on the file and on the time's form."""
+    text = (Path(__file__).resolve().parents[1] / "scripts" / "weekly_maintenance.sh").read_text()
+    assert ('echo "$(date -u +%FT%TZ) unstamped ots manifest(s) found" \\\n'
+            '    >> Data/OTS-GAPS.log') in text
+
+
 def test_digest_prints_open_operator_decisions(monkeypatch, tmp_path):
     """Incident 2026-11-10: requests of the operator lived only in report
     emails and about half went unanswered. The register's OPEN `D-` rows are
@@ -233,7 +301,7 @@ class _FakeSMTP:
     def __init__(self, *a, **k): pass
     def __enter__(self): return self
     def __exit__(self, *a): return False
-    def starttls(self): pass
+    def starttls(self, *, context): pass
     def login(self, *a): pass
     def send_message(self, msg):
         _FakeSMTP.sent = {"subject": msg["Subject"], "body": msg.get_content()}

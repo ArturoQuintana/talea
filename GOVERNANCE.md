@@ -72,6 +72,45 @@ what it is corrected for:
 5. **Forward only.** Nothing settled before the amendment decides an
    exploratory comparison, whatever it shows.
 
+**Amendment 2** (ratified by the owner in writing 2026-12-27; in force from
+2026-12-27T18:46:41Z). It adds a check on the executable P&L (VERIFY.md
+section 4, daily-reset reading: the battery is empty at each day's start):
+
+1. **Where it applies.** Only to an exploratory comparison in which at least one
+   strategy version was registered in that market after that instant.
+   "Registered" is the commit on the project's main branch that adds the version
+   to that market's panel, so a strategy that is old in one market is new in a
+   market added later. Every other comparison stays under Amendment 1 unchanged;
+   for those, once a reviewed tool computes it, the executable result is shown
+   beside a decision for information only.
+2. **What stays on booked P&L.** The family, the Holm order and every threshold
+   are computed on booked P&L alone, as in Amendment 1. Equal booked `p_eff`
+   values are ordered by strategy identifiers, ascending: for "A beats B", by A,
+   then by B. The check changes none of them, and a failed check frees no alpha
+   for another comparison.
+3. **What it asks.** A covered comparison that is significant on booked P&L must
+   also hold on executable P&L, over every shared settled day that counts for it
+   at the same instant, days tied on booked P&L included. Daily values and totals
+   are not rounded; a day is a tie when the absolute value of A minus B, rounded
+   to cents, is below 0.01. It passes with at least 30 non-tied days on executable P&L,
+   `p_eff` at or below that comparison's own booked threshold and, for a
+   promotion, an executable total not below the primary's; the booked conditions
+   for promotion still apply.
+4. **Retirement** needs "the primary beats S" and "the same other shadow beats
+   S", each significant on booked P&L and each passing the check where it
+   applies.
+5. **What it can do.** It can only withhold a decision, never cause one. A failed
+   check blocks that comparison at that review only: the report shows both
+   results and the comparison is looked at again at the next month-end review.
+   If several shadows meet the booked conditions for promotion at the same
+   review, none is promoted automatically, even if only one passes the check: the
+   owner may choose only among those that satisfy every applicable check, and if
+   none does, none is promoted.
+6. **If the check cannot be computed**, or the referee cannot independently
+   confirm it, no decision may rely on that comparison. The confirmatory
+   comparison, its reporting note, the falsification criteria and all receipts
+   are unchanged.
+
 **Reporting note for the confirmatory comparison** (written 2026-11-11, when it
 stood at 83 of its 90 non-tied days; in force from the commit that published
 it). It changes no rule: the verdict is decided on the booked P&L as registered.

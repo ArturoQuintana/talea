@@ -5,11 +5,12 @@ import hashlib
 import json
 import os
 import smtplib
+import ssl
 import statistics
 import subprocess
 import sys
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import getaddresses
 from pathlib import Path
@@ -70,6 +71,33 @@ def _liveness_rows(now: datetime) -> list[dict]:
                              prices_path=DATA_DIR / s / "prices.json",
                              ots_dir=DATA_DIR / s / "ots") for s in MARKETS]
     return assess(views, now)
+
+
+def _ots_gap_alert(now: datetime) -> str | None:
+    """The digest's words when the last weekly run found a manifest that was
+    never stamped (or failed to check), register T-58. That run then adds a line
+    to Data/OTS-GAPS.log (scripts/weekly_maintenance.sh). Old lines stay in the
+    file, so the newest one counts for 7 days: until the next weekly run, which
+    adds another if it is still so. A line whose time cannot be read counts too.
+    A file that cannot be read is told in its own words, and never stops the
+    digest."""
+    try:
+        lines = (DATA_DIR / "OTS-GAPS.log").read_text().split("\n")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        return ("OTS-GAPS.log cannot be read — whether the weekly run found a manifest with no "
+                "timestamp proof is not known (scripts/audit_ots_manifests.py checks it)")
+    newest = next((line for line in reversed(lines) if line.strip()), None)
+    if newest is None:
+        return None
+    try:
+        if now - datetime.fromisoformat(newest.split()[0]) >= timedelta(days=7):
+            return None
+    except (ValueError, TypeError):
+        pass
+    return ("OTS-GAPS.log has a new line — the weekly run found a manifest with no timestamp "
+            "proof, or could not check (scripts/audit_ots_manifests.py lists them)")
 
 
 def build_digest(now: datetime | None = None) -> tuple[str, str] | None:
@@ -158,6 +186,8 @@ def build_digest(now: datetime | None = None) -> tuple[str, str] | None:
         alerts.append("losing day in latest settlement (data, not a bug)")
     if crosscheck:
         alerts.append("CROSSCHECK-ALERTS.log present — price routes disagreed")
+    if ots_gap := _ots_gap_alert(now or datetime.now(timezone.utc)):
+        alerts.append(ots_gap)
     if dark:
         lines.append("")
         lines.append("Liveness (scripts/check_liveness.py):")
@@ -258,11 +288,25 @@ def email_digest(summary: dict, *, _smtp=smtplib.SMTP) -> None:
         _send_email(to, password, subject, body, _smtp)
         print(f"[esios-paper] digest emailed ({subject!r})")
     except Exception as exc:
-        print(f"[esios-paper] digest email FAILED (non-fatal): {exc}")
+        print(f"[esios-paper] digest email FAILED (non-fatal): {_mail_error(exc)}")
 
 
-class RecipientRefused(Exception):
-    """The mail server accepted the message but refused the operator's address."""
+class RecipientRefused(smtplib.SMTPRecipientsRefused):
+    """The mail server accepted the message but refused the operator's address,
+    or that address could not be read (then it holds no recipient)."""
+
+
+def _mail_error(exc: Exception) -> str:
+    """What a log may say of a failed email: the exception's class and the
+    server's numbers. Never its text, which can hold an address."""
+    try:
+        if isinstance(exc, smtplib.SMTPRecipientsRefused):
+            codes = [int(code) for code, _ in exc.recipients.values()]
+        else:
+            codes = [int(exc.smtp_code)] if hasattr(exc, "smtp_code") else []
+    except Exception:           # noqa: BLE001 — a malformed answer has no number to show
+        codes = []
+    return type(exc).__name__ + (f" (SMTP codes {codes})" if codes else "")
 
 
 def _send_email(to: str, password: str, subject: str, body: str, _smtp) -> None:
@@ -283,13 +327,13 @@ def _send_email(to: str, password: str, subject: str, body: str, _smtp) -> None:
     msg["Subject"] = subject
     msg.set_content(body)
     with _smtp("smtp.gmail.com", 587, timeout=30) as s:
-        s.starttls()
+        s.starttls(context=ssl.create_default_context())   # without it, no certificate or name check
         s.login(sender, password)
         refused = s.send_message(msg) or {}
     to_addrs = [addr for _, addr in getaddresses([to]) if addr]
-    to_codes = [int(refused[a][0]) for a in to_addrs if a in refused]
-    if to_codes or not to_addrs:
-        raise RecipientRefused(f"the operator's address was refused or unreadable (SMTP codes {to_codes})")
+    to_refused = {a: refused[a] for a in to_addrs if a in refused}
+    if to_refused or not to_addrs:
+        raise RecipientRefused(to_refused)
     if refused:
         print(f"[esios-paper] the server refused the copy only "
               f"(SMTP codes {[int(code) for code, _ in refused.values()]})")
@@ -308,7 +352,7 @@ def email_alert(subject: str, body: str, *, _smtp=smtplib.SMTP) -> bool:
     try:
         _send_email(to, password, subject, body, _smtp)
     except Exception as exc:
-        print(f"[esios-paper] alert email FAILED: {type(exc).__name__}")
+        print(f"[esios-paper] alert email FAILED: {_mail_error(exc)}")
         return False
     print(f"[esios-paper] alert emailed ({subject!r})")
     return True
@@ -482,9 +526,11 @@ def git_backup(label: str) -> None:
         # pre-tick `pull --ff-only` fails on the now-diverged history, so every
         # later commit stays local forever (incident 2026-11-03..09: ES/DE/GB
         # never reached origin and ERCOT never reached the mirror). Rebase our
-        # UNPUSHED local commits onto origin (writers own disjoint Data/<slug>/
-        # paths, so this is conflict-free; on any conflict we abort and leave
-        # the local state intact) and push once more. Never a force-push: no
+        # UNPUSHED local commits onto origin and push once more. The paths are no
+        # longer disjoint (the weekly run also commits the ots/ proofs of ERCOT and
+        # JP), so the rebase is not conflict-free by construction; no case is known
+        # where both change one file. On a conflict we abort and leave the local
+        # state intact. Never a force-push: no
         # published history is rewritten. No --autostash: on a dirty tree it can
         # exit 0 with conflict markers left in a file; without it a dirty tree
         # makes the rebase refuse and the failure is logged below.

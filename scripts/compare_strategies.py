@@ -1,9 +1,9 @@
 """The pre-registered strategy comparison, as amended.
 
-Rules: docs/multiple-comparisons-policy.md — Option C (ratified 2026-08-27) and
+Rules: docs/multiple-comparisons-policy.md — Option C (ratified 2026-08-27),
 Amendment 1 (ratified 2026-11-10, in force for data settled after
-2026-11-11T03:30:00Z). This script only applies them; it decides nothing the
-text does not.
+2026-11-11T03:30:00Z) and Amendment 2 (ratified 2026-12-27). This script only
+applies them; it decides nothing the text does not.
 
 What it computes, per market:
 
@@ -24,6 +24,12 @@ What it computes, per market:
   moving-block-bootstrap table (Data/calibration/sign_bar.json, n = 30..90).
   Beyond the table the plain sign test applies. The file must be byte-identical
   to the one frozen on 2026-08-27 (clause 8) or no verdict is printed.
+- AMENDMENT 2 covers an exploratory comparison unless both its versions were
+  registered in that market before the ratification (AT_RATIFICATION). A covered
+  comparison that is significant on booked P&L decides nothing unless its
+  executable check passes. The check itself is not built yet, so every such
+  comparison is WITHHELD (clause 8). The family, k and the thresholds never
+  depend on it.
 
 WHAT IT PRINTS. By default: wins, ties and losses and how far each comparison is
 from a decision look — no p-value and no verdict, because a comparison is
@@ -72,6 +78,17 @@ R7_SHARED_MIN = 60              # shared settled days, R7 comparisons only (clau
 # The single a-priori comparison (registered 2026-08-01), clauses 2 and 5.
 CONFIRMATORY = {"market": "es", "a": CLIMATOLOGY, "b": PERSISTENCE,
                 "since": "2026-08-01", "n": 90, "alpha": 0.05}
+# Amendment 2, clause 1: the (market, strategy) pairs registered before the
+# ratification instant, 2026-12-27T18:46:41Z. A closed list: NEVER add to it. A
+# comparison with a side that is not here is covered, so a name nobody listed
+# is covered too.
+AT_RATIFICATION = frozenset(
+    (slug, name) for slug in ("es", "de", "gb", "ercot", "it", "pt", "fr", "jp")
+    for name in (PERSISTENCE, CLIMATOLOGY, "battery-2h2h-rankblend", "battery-2h2h-weekly"))
+# Those of the list taken off the panel after that instant and registered again
+# (reviewed; a test holds it to main's history). Clause 1: they are new.
+REREGISTERED: frozenset[tuple[str, str]] = frozenset()
+CHECK_NOT_BUILT = "check not computed (not built)"
 
 
 # ---- the statistics -----------------------------------------------------------
@@ -115,8 +132,11 @@ def p_effective(cal: dict | None, wins: int, n: int) -> tuple[float, str]:
 # ---- rows and pairing ---------------------------------------------------------
 
 def strategy_id(row: dict) -> str:
-    """A strategy is (name, version). Version 1 goes by the bare name."""
-    v = str(row.get("strategy_version") or "1")
+    """A strategy is (name, version). Version 1 goes by the bare name, and a row
+    with no version is version 1. Any other version is a non-empty string."""
+    v = row.get("strategy_version", "1")
+    if not isinstance(v, str) or not v or v != v.strip():
+        raise ValueError(f"a row of {row['strategy']} has the invalid strategy_version {v!r}")
     return row["strategy"] if v == "1" else f"{row['strategy']}@v{v}"
 
 
@@ -126,6 +146,12 @@ def settled_at(row: dict) -> datetime | None:
         return None
     d = datetime.fromisoformat(ts)
     return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def _until(rows: list[dict], as_of: datetime | None) -> list[dict]:
+    """The rows not settled later than `as_of`. A replay applies this before it
+    reads anything else, so no later row can stop it or add a line to it."""
+    return rows if as_of is None else [r for r in rows if (settled_at(r) or as_of) <= as_of]
 
 
 def _counts(row: dict, after: datetime | None, as_of: datetime | None) -> bool:
@@ -146,7 +172,7 @@ def pair(rows: list[dict], a: str, b: str, *, after: datetime | None = None,
     """A vs B over the days on which BOTH have a row that counts. `first_n`
     stops at the first_n-th non-tied day (the confirmatory terminal look)."""
     by_day: dict[str, dict[str, dict]] = {}
-    for r in rows:
+    for r in _until(rows, as_of):
         s = strategy_id(r)
         if s in (a, b) and _counts(r, after, as_of) \
                 and not (since_target and r["target"] < since_target):
@@ -182,24 +208,33 @@ def pair(rows: list[dict], a: str, b: str, *, after: datetime | None = None,
 
 def primary_strategy() -> str:
     """Clause 7: the strategy registered as primary at the time of the look."""
-    return loop.STRATEGIES[0]["strategy"]
+    return strategy_id(loop.STRATEGIES[0])
 
 
 def is_confirmatory(slug: str, a: str, b: str) -> bool:
     return (slug, a, b) == (CONFIRMATORY["market"], CONFIRMATORY["a"], CONFIRMATORY["b"])
 
 
+def is_covered(slug: str, a: str, b: str) -> bool:
+    """Amendment 2, clause 1: at least one side was registered in this market
+    after the ratification."""
+    return not {(slug, a), (slug, b)} <= AT_RATIFICATION - REREGISTERED
+
+
 def market_look(slug: str, rows: list[dict], cal: dict | None, *,
                 as_of: datetime | None = None, primary: str | None = None) -> dict:
-    """Everything Amendment 1 says about one market's exploratory comparisons:
+    """Everything the amendments say about one market's exploratory comparisons:
     the comparisons, which are in the family, the Holm thresholds, and what
-    R1 and R7 conclude. A caller that is not a decision look must show only the
-    counts (see the module docstring)."""
-    primary = primary or primary_strategy()
+    R1 and R7 conclude. `significant` is the booked result; `decides` is the
+    only thing a conclusion may rest on (Amendment 2, clauses 5 to 8). A caller
+    that is not a decision look must show only the counts (see the module
+    docstring)."""
+    primary, rows = primary or primary_strategy(), _until(rows, as_of)
     names = sorted({strategy_id(r) for r in rows if "pnl_eur" in r})
     shadows = [s for s in names if s != primary]
     out = {"market": slug, "primary": primary, "shadows": shadows,
-           "comparisons": [], "k": 0, "r1": {}, "r7": {}, "evaluated": primary in names}
+           "comparisons": [], "k": 0, "r1": {}, "r1_booked": [], "r7": {},
+           "evaluated": primary in names}
     if not out["evaluated"]:         # clause 3: the primary does not commit here
         return out
 
@@ -212,6 +247,7 @@ def market_look(slug: str, rows: list[dict], cal: dict | None, *,
     for rule, a, b in specs:
         c = {**pair(rows, a, b, after=AMENDMENT_1_AT, as_of=as_of), "rule": rule,
              "confirmatory": is_confirmatory(slug, a, b), "significant": False,
+             "covered": is_covered(slug, a, b), "withheld": None, "decides": False,
              "p_eff": None, "p_kind": None, "threshold": None}
         c["eligible"] = (not c["confirmatory"] and c["n"] >= N_MIN
                          and (rule == "R1" or c["shared"] >= R7_SHARED_MIN))
@@ -229,6 +265,10 @@ def market_look(slug: str, rows: list[dict], cal: dict | None, *,
             c["significant"] = True
         else:
             stopped = True
+    for c in family:                 # after the family, which the check never changes
+        if c["significant"] and c["covered"]:
+            c["withheld"] = CHECK_NOT_BUILT
+        c["decides"] = c["significant"] and c["withheld"] is None
     out["comparisons"], out["k"] = comps, k
 
     def find(rule, a, b):
@@ -244,14 +284,18 @@ def market_look(slug: str, rows: list[dict], cal: dict | None, *,
             out["r1"][s] = "sign test not met"
         elif (r1["pooled_capture_a"] is not None and r1["pooled_capture_b"] is not None
               and r1["pooled_capture_a"] >= r1["pooled_capture_b"]):
-            out["r1"][s] = "BAR MET"
+            out["r1_booked"].append(s)
+            out["r1"][s] = "BAR MET" if r1["decides"] else f"WITHHELD: {r1['withheld']}"
         else:
             out["r1"][s] = "sign test met, pooled capture below the primary's: bar not met"
 
         vs_primary = find("R7", primary, s)
         vs_shadows = [find("R7", t, s) for t in shadows if t != s]
-        if vs_primary["significant"] and any(c["significant"] for c in vs_shadows):
+        if vs_primary["decides"] and any(c["decides"] for c in vs_shadows):
             out["r7"][s] = "DOMINATED"
+        elif vs_primary["significant"] and any(c["significant"] for c in vs_shadows):
+            held = [c for c in [vs_primary, *vs_shadows] if c["withheld"]]
+            out["r7"][s] = f"WITHHELD: {held[0]['withheld']}"
         elif not vs_primary["eligible"]:
             out["r7"][s] = (f"not at its precondition ({vs_primary['shared']} of "
                             f"{R7_SHARED_MIN} shared days, {vs_primary['n']} of {N_MIN} non-tied)")
@@ -318,7 +362,8 @@ def render_decision(slug: str, look: dict, conf: dict | None) -> list[str]:
     lines = [f"{slug.upper()}  primary: {short(look['primary'])}"]
     if not look["evaluated"]:
         return lines + ["  the primary does not commit in this market: no R1 or R7 "
-                        "evaluation (Amendment 1, clause 3)"]
+                        "evaluation (Amendment 1, clause 3)"] + (
+            [_render_confirmatory(conf)] if conf is not None else [])
     family = sorted((c for c in look["comparisons"] if c["eligible"]),
                     key=lambda c: (c["p_eff"], c["a"], c["b"]))
     lines.append(f"  family: k = {look['k']}" + ("" if family else
@@ -328,13 +373,13 @@ def render_decision(slug: str, look: dict, conf: dict | None) -> list[str]:
             f"    {j}. {c['rule']} {short(c['a'])} beats {short(c['b'])}: n={c['n']} "
             f"({_wtl(c)}, {c['shared']} shared, {c['first_day']}..{c['last_day']}) "
             f"p_eff={c['p_eff']:.6f} ({c['p_kind']}) vs {c['threshold']:.6f} -> "
-            f"{'SIGNIFICANT' if c['significant'] else 'not significant'}")
+            + (f"WITHHELD: {c['withheld']}" if c["withheld"] else
+               "SIGNIFICANT" if c["decides"] else "not significant"))
     waiting = [c for c in look["comparisons"] if not c["eligible"] and not c["confirmatory"]]
     if waiting:
         lines.append("  not in the family (precondition not met; counts only):")
         lines += [f"    {c['rule']} {short(c['a'])} beats {short(c['b'])}: {_wtl(c)}, "
                   f"{c['n']} non-tied, {c['shared']} shared" for c in waiting]
-    promoted = []
     for s in look["shadows"]:
         r1 = next(c for c in look["comparisons"]
                   if (c["rule"], c["a"]) == ("R1", s))
@@ -342,10 +387,16 @@ def render_decision(slug: str, look: dict, conf: dict | None) -> list[str]:
                f"{_pct(r1['pooled_capture_b'])})" if r1["significant"] else "")
         lines.append(f"  R1 {short(s)}: {look['r1'][s]}{cap}")
         lines.append(f"  R7 {short(s)}: {look['r7'][s]}")
-        promoted += [s] if look["r1"][s] == "BAR MET" else []
-    if len(promoted) > 1:
+    if len(look["r1_booked"]) > 1 and not any(
+            is_covered(slug, s, look["primary"]) for s in look["r1_booked"]):
         lines.append("  NOTE: more than one shadow meets R1 at this look. The rules do "
                      "not say which is promoted — that is the operator's decision.")
+    elif len(look["r1_booked"]) > 1:     # booked, so a withheld one counts here
+        may = [short(s) for s in look["r1_booked"] if look["r1"][s] == "BAR MET"]
+        lines.append("  NOTE: more than one shadow meets R1 on booked P&L at this look, so none "
+                     "is promoted automatically (Amendment 2, clause 7). "
+                     + (f"The operator may choose among: {', '.join(may)}." if may else
+                        "None satisfies every applicable check, so none is promoted."))
     if conf is not None:
         lines.append(_render_confirmatory(conf))
     return lines
@@ -393,9 +444,18 @@ def main(argv: list[str] | None = None) -> int:
     if len(a.pair) not in (0, 2) or (a.market and a.market not in MARKETS):
         ap.error("give two strategy names or none; --market must be a registered slug")
 
+    slugs = [a.market or CONFIRMATORY["market"]] if a.pair else [a.market] if a.market else list(MARKETS)
+    ledgers = {slug: load_rows(slug) for slug in slugs}
+    try:                                 # before anything is shown
+        for row in (r for rows in ledgers.values() for r in _until(rows or [], a.as_of)):
+            strategy_id(row)
+    except ValueError as exc:
+        print(f"NO VERDICT: {exc}. Stop and tell the operator.")
+        return 2
+
     if a.pair:
-        slug = a.market or CONFIRMATORY["market"]
-        rows = load_rows(slug) or []
+        slug, = slugs
+        rows = ledgers[slug] or []
         ever = pair(rows, *a.pair, as_of=a.as_of)
         since = pair(rows, *a.pair, after=AMENDMENT_1_AT, as_of=a.as_of)
         if not ever["shared"]:
@@ -426,8 +486,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Strategy comparisons — counts only. A comparison is decided at a "
               "month-end review (Amendment 1, clause 4).")
     seen: list[datetime] = []
-    for slug in ([a.market] if a.market else list(MARKETS)):
-        rows = load_rows(slug)
+    for slug, rows in ledgers.items():
         if rows is None:
             print(f"{slug.upper()}  no ledger in this checkout")
             continue

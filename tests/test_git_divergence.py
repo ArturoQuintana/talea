@@ -5,8 +5,8 @@ pre-tick `git pull --ff-only` failed and every git_backup push was rejected
 again. ES/DE/GB stopped reaching origin and ERCOT stopped reaching the server
 (hence the public mirror: page "as of 11-08", data stopped 11-03).
 
-These run REAL git against a bare origin with two writers on disjoint
-Data/<slug>/ paths — the way the bug actually happened."""
+These run REAL git against a bare origin with two writers on different
+Data/<slug>/ files — the way the bug actually happened."""
 from __future__ import annotations
 
 import hashlib
@@ -137,8 +137,10 @@ def test_server_pull_recovers_from_diverged_history(tmp_path, script):
 
 @pytest.mark.parametrize("script", PULL_SCRIPTS)
 def test_server_pull_aborts_cleanly_on_conflict(tmp_path, script):
-    """Writers own disjoint paths, but if a conflict ever happens the rebase
-    must be ABORTED (never left half-applied) and local data kept intact."""
+    """The paths are no longer disjoint (the weekly run also commits the ots/
+    proofs of ERCOT and JP), so the rebase is not conflict-free by construction;
+    no case is known where both change one file. On a conflict the rebase must be
+    ABORTED (never left half-applied) and local data kept intact."""
     origin, server, actions = _diverged(tmp_path)
     _write(server, "Data/ercot/receipts.jsonl", "ercot-1\nlocal-conflict\n")
     _git(server, "commit", "-qam", "conflicting")
@@ -209,6 +211,49 @@ def test_git_backup_never_autostashes(tmp_path, monkeypatch, capsys):
     assert not any("--autostash" in c for c in seen)
 
 
+# ---- weekly_maintenance.sh: which proofs it starts the client for ----
+
+def _weekly_upgrades(tmp_path: Path, proofs: dict[str, bytes | None]) -> list[str]:
+    """Run the script's own upgrade loop over made-up proofs (None: a directory)
+    with a stand-in `uvx`, and return the files it was asked to upgrade."""
+    text = (ROOT / "scripts" / "weekly_maintenance.sh").read_text()
+    m = re.search(r"^BITCOIN_TAG=.*?^done\n", text, re.M | re.S)
+    assert m, "weekly_maintenance.sh lost its upgrade loop"
+    for name, body in proofs.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).mkdir() if body is None else (tmp_path / name).write_bytes(body)
+    (tmp_path / "bin").mkdir()
+    fake = tmp_path / "bin" / "uvx"
+    fake.write_text('#!/bin/sh\nfor last; do :; done\necho "$last" >> asked\nexit 1\n')
+    fake.chmod(0o755)
+    subprocess.run(["bash", "-c", "set -uo pipefail\n" + m.group(0)], cwd=tmp_path, check=True,
+                   env={**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}"})
+    asked = tmp_path / "asked"
+    return asked.read_text().split() if asked.exists() else []
+
+
+def test_the_weekly_run_starts_the_client_only_for_proofs_with_no_bitcoin_block(tmp_path):
+    """Register W-07: it started the client once for every proof ever made, so
+    the run grew each week towards the 12:30 tick. A failed upgrade (the stand-in
+    exits 1) does not stop the ones after it, and a proof that grep cannot read
+    goes to the client."""
+    source = (ROOT / "scripts" / "ots_block_lag.py").read_text()
+    BITCOIN_TAG = bytes.fromhex(re.search(r'^BITCOIN_TAG = bytes.fromhex\("(\w+)"\)', source, re.M).group(1))
+    pending = bytes.fromhex("83dfe30d2ef90c8e")                     # a calendar's promise
+    head = b"\x00OpenTimestamps\x00\n\xff\x80"                      # not text, holds a newline
+    assert _weekly_upgrades(tmp_path, {
+        "Data/de/ots/a.txt.ots": head + pending,
+        "Data/de/ots/b.txt.ots": head + BITCOIN_TAG + b"\x03\x01\x02\x03",
+        "Data/ercot/ots/c.txt.ots": head + pending + BITCOIN_TAG + b"\x03\x01\x02\x03",
+        "Data/ercot/ots/d.txt.ots": head + BITCOIN_TAG[:-1] + b"\x02",
+        "Data/es/ots/e.txt.ots": b"",
+        "Data/es/ots/e.txt": b"a manifest, not a proof",
+        "Data/es/ots/f.txt.ots": head + BITCOIN_TAG[1:] + b"\x03\x01\x02\x03",
+        "Data/es/ots/g.txt.ots": None,                               # grep fails on it
+    }) == ["Data/de/ots/a.txt.ots", "Data/ercot/ots/d.txt.ots", "Data/es/ots/e.txt.ots",
+           "Data/es/ots/f.txt.ots", "Data/es/ots/g.txt.ots"]
+
+
 # ---- weekly_maintenance.sh: the final sync+push (esios-ots-upgrade.service) ----
 
 def _weekly_push_block() -> str:
@@ -228,7 +273,7 @@ def _run_weekly_push(server: Path) -> subprocess.CompletedProcess:
 def test_weekly_push_recovers_when_origin_moved_during_the_run(tmp_path):
     """2026-11-08: esios-ots-upgrade.service FAILED — the weekly run committed
     its OTS upgrades, then its bare `git push` was rejected (non-fast-forward)
-    and the commit stayed on the server. The run holds the checkout ~7 minutes
+    and the commit stayed on the server. The run holds the checkout for minutes
     inside the ERCOT Actions push window, so origin moving meanwhile is the
     expected case: the closing loop must rebase the weekly commit onto origin
     and push — exit 0, both writers' data on origin, nothing force-pushed."""
@@ -378,7 +423,7 @@ PINNED = {
     # read-only: starts jp.yml on the server's evening push when JP's next receipt is missing (D-44)
     "jp-kicker.yml": {"sha256": "b038c666f4ea7f62a09556d6e18e58e0773b3cf79359848a9a953ca91db4cdf8", "writes": None},
     # WRITER: JP's ladder; commits and pushes Data/jp
-    "jp.yml": {"sha256": "d6b2e818595ec6ffbcf0ab4490233cf43f33734367c06bd53ea1c1a67537d844", "writes": "jp"},
+    "jp.yml": {"sha256": "301f1b779de41ab5524d930b63290f3e42de50c6f6eb6fb3d40174259db5d217", "writes": "jp"},
     # read-only: every registered market still reaches origin
     "liveness.yml": {"sha256": "a479901cc898052651cc5ff522a9fcb8c16bdd464cd131fdf05da7cf5cc109af", "writes": None},
     # read-only: every change to main is a PR merge or a writer's push within its paths
@@ -388,13 +433,17 @@ PINNED = {
     # read-only: when each receipt reached GitHub, against its deadline (register T-35)
     "receipt-push-times.yml": {"sha256": "163041dfab1ed9da37ed528941072195074069a2dd9d04856f969ee41de0ae9e", "writes": None},
     # read-only on the repository: the red-main alert (issues and email)
-    "red-main.yml": {"sha256": "b1bb18c2681edeb81dea471cd7acf42208b48e252f165c60cf373abba1fcfe67", "writes": None},
+    "red-main.yml": {"sha256": "c1bf6a1ad453c00c14c7450dee6943520c3c1d58672a01a073032dcba2da876c", "writes": None},
     # read-only: D-36's trigger T2, a receipt stamped within 60 s of its deadline (register T-41)
     "stamp-margin.yml": {"sha256": "3d404f38929485c1f74cdb60755698ee91ba7b7f1a0b50154c4c7b104e1d56d8", "writes": None},
     # read-only: the weekly token-route refresh of Data/esios_prices.json still reaches main
     "token-route-freshness.yml": {"sha256": "01e54268a0709ea7ddf3c82eb3985443f6f30c91229b9af1bdb5ddbe4e44e16a", "writes": None},
     # read-only: D-36's trigger T1, a write gap of 100 ms or more (register T-41)
     "write-gap.yml": {"sha256": "be34e6da2d6bdd5e381a931bafb34c92e27c09ad69665d94c672470897141ae7", "writes": None},
+    # read-only: JP's dead-man ping reached its own healthchecks check (register T-53)
+    "hc-routing-jp.yml": {"sha256": "6a9e138fd1546a5e9698458a0d3ad5ac54d1c7675676e489a9ecb095f7c270a1", "writes": None},
+    # read-only: ERCOT's dead-man ping reached its own healthchecks check (register T-53)
+    "hc-routing-ercot.yml": {"sha256": "0828961ecf6254dc62e2b808aa9df51f28757f56d1999b8108b281a212935f1d", "writes": None},
 }
 # workflow file -> the market it writes. The behaviour tests below run for
 # exactly these; that a file is a writer is a fact written in the table by a

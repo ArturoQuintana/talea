@@ -95,9 +95,15 @@ Not every market carries the same strength of evidence yet; stated plainly:
 The Spanish day-ahead auction publishes prices for delivery day T at ~13:15
 CET on T-1. A receipt for target T is honest only if it existed before that.
 
-**Weak check (trusts GitHub):** every tick commits and pushes `Data/`. Compare
-any receipt's `committed_at` (UTC, inside the file) with the push time of the
-commit that introduced it: `git log --follow --format='%H %cI' -- Data/es/receipts.jsonl`.
+**Weak check (trusts GitHub):** every tick commits `Data/` and pushes it here.
+`git log --follow --format='%H %cI' -- Data/es/receipts.jsonl` finds the commit
+that introduced a receipt. Its `%cI` is the time that commit was MADE, by the
+committer's clock, not the time it was pushed. The push time is in GitHub's own
+activity record of this repository (the Activity page, or `gh api
+"repos/{owner}/{repo}/activity?ref=refs/heads/main"` in a clone): find the push
+that delivered the commit, and compare its time with the instant the receipt must
+predate. GitHub keeps that record for a limited time; for older receipts only the
+strong check remains.
 
 **Strong check (trusts no one):** `Data/es/ots/<date>.txt` holds the SHA-256 of
 both audit files at stamp time; `<date>.txt.ots` is an OpenTimestamps proof
@@ -109,10 +115,11 @@ anchoring that manifest in Bitcoin. Verify with the open-source client:
 (Proofs are stamped daily and upgraded to Bitcoin-anchored weekly; a
 just-created proof may still be "pending" — re-run `ots upgrade` later.)
 
-**What time the strong check proves (measured 2026-11-11).** `ots verify` shows
+**What time the strong check proves (measured 2026-11-11,
+again 2026-12-27).** `ots verify` shows
 the manifest existed when its Bitcoin block was mined, and that block is mined
-some time AFTER the stamp is submitted. Until this date nobody had measured the
-gap (a red-team review raised it on 2026-10-01). `scripts/ots_block_lag.py`
+some time AFTER the stamp is submitted. Until the first of these dates nobody had
+measured the gap (a red-team review raised it on 2026-10-01). `scripts/ots_block_lag.py`
 measures it from the audit files: for each receipt it finds the manifests that
 cover it (a manifest's receipts hash equals the hash of a line-prefix of
 today's file), takes the earliest Bitcoin block among their proofs, and
@@ -121,24 +128,44 @@ every target day committed since stamping began and anchored so far:
 
 | Market | Must predate | Target days | Commit to block: median / longest | Block at or after that instant | Block under 1 h before it | Tightest margin otherwise |
 |---|---|---|---|---|---|---|
-| ES | 13:15 Madrid | 92 (2026-08-09 to 2026-11-08) | 21 min / 16.1 h | 1 | 2 | 28 min |
-| DE | 12:40 Berlin | 73 (2026-08-28 to 2026-11-08) | 22 min / 5.5 h | 2 | 17 | 14 min |
-| ERCOT | 13:30 Chicago | 65 (2026-08-28 to 2026-11-04) | 20 min / 2.3 h | 0 | 0 | 3.3 h |
-| GB | start of the target day, London | 70 (2026-08-31 to 2026-11-08) | 21 min / 1.8 h | 0 | 0 | 12.2 h |
+| ES | 13:15 Madrid | 141 (2026-08-09 to 2026-12-27) | 26 min / 16.1 h | 2 | 5 | 1 min |
+| DE | 12:40 Berlin | 122 (2026-08-28 to 2026-12-27) | 28 min / 5.5 h | 4 | 30 | 13 min |
+| ERCOT | 13:30 Chicago | 117 (2026-08-28 to 2026-12-28) | 26 min / 2.4 h | 0 | 0 | 3.3 h |
+| GB | start of the target day, London | 119 (2026-08-31 to 2026-12-27) | 27 min / 3.2 h | 0 | 0 | 10.8 h |
 
-- **Three receipts' blocks came too late for the strong check.** ES target
-  2026-08-09 (committed 2026-08-08, the first day of stamping: its block was
-  mined 14.1 h after publication). DE target 2026-08-28 (the first day of DE
-  stamping: 3.8 h after). DE target 2026-10-11 (block at 10:47 UTC, seven
-  minutes after the nominal 12:40 Berlin). For these three the Bitcoin anchor
-  alone does not show the receipt predates its prices. The DE 2026-10-11
-  receipt is still covered by the weak check (its push time on this mirror);
-  the other two predate this mirror's per-tick history (below), so nothing in
-  this repository corroborates them.
-- **Margins under an hour are not proof either way.** A block's time is set by
+- **On six target days the block came too late for the strong check.** For these
+  the Bitcoin anchor alone does not show that the receipts predate their prices:
+
+  | Target day | Receipts committed (UTC) | Block mined (UTC) | After nominal publication by |
+  |---|---|---|---|
+  | ES 2026-08-09 (first day of ES stamping) | 2026-08-08 09:11 | 2026-08-09 01:20 | 14.1 h |
+  | DE 2026-08-28 (first day of DE stamping) | 2026-08-27 09:00 | 2026-08-27 14:28 | 3.8 h |
+  | DE 2026-10-11 | 2026-10-10 09:00 | 2026-10-10 10:47 | 7 min |
+  | DE 2026-11-25 | 2026-11-24 10:00 | 2026-11-24 12:14 | 34 min |
+  | DE 2026-12-18 | 2026-12-17 10:00 | 2026-12-17 13:14 | 1.6 h |
+  | ES 2026-12-18 | 2026-12-17 10:01 | 2026-12-17 13:14 | 59 min |
+
+  The four from October on are still covered by the weak check. GitHub's activity
+  record of this mirror, read on 2026-12-27, shows the push that delivered their
+  receipts, and that the head before it did not hold them:
+
+  | Target day | Pushed to this mirror (UTC) | Before nominal publication by |
+  |---|---|---|
+  | DE 2026-10-11 | 2026-10-10 09:01:12 | 99 min |
+  | DE 2026-11-25 | 2026-11-24 10:01:34 | 98 min |
+  | DE 2026-12-18 | 2026-12-17 10:01:38 | 98 min |
+  | ES 2026-12-18 | 2026-12-17 10:01:38 (the same push) | 133 min |
+
+  They are written here because GitHub does not keep that record for ever. The
+  first two late days predate this mirror's per-tick history (below), so nothing in
+  this repository corroborates them. The last three were found on 2026-12-27, up to
+  a month late, because nothing ran the script regularly.
+- **On-time margins under an hour are not proof either way.** A block's time is set by
   its miner and only loosely bound to real time (consensus tolerates about two
   hours ahead), and the publication times used here are nominal. Germany has
-  17 such days and Spain 2; a margin of hours, as on the remaining days and on
+  30 such days and Spain 5. Spain's tightest day is target 2026-11-25: its block
+  came 50 seconds before the nominal time, and is the block listed above as late
+  for Germany. A margin of hours, as on the remaining days and on
   every ERCOT and GB day, is solid.
 - **Receipts committed before a market's first manifest** have no
   pre-publication anchor at all and cannot get one (next paragraph).
@@ -261,17 +288,41 @@ nothing.
 
 ## 3. The no-cherry-picking claim
 
-Both audit files are append-only: every receipt ever committed has a
-settlement or a documented missed day. MISSED days stay in the record
-(2026-08-05 and 2026-08-07 are real examples). LOSING days will stay
+Both audit files are append-only. A strategy MISSES a day when it has no
+receipt for a day between its first and its latest receipt target, and MISSED
+days stay in the record (2026-08-05 and 2026-08-07 are real examples). A
+strategy that by construction never commits in a market has no missed days
+there (GB's persistence and rankblend, described above). A receipt settles
+once every hour of its local day is stored and every hour it chose is among
+them; until then it is unsettled, and it stays in the record either way. So a
+receipt can stay unsettled for good: because its day is a final price-data gap
+(the list below), or because an hour it chose does not exist on the day the
+clocks go forward. LOSING days will stay
 identically when they occur — as of 2026-08-21 the primary has none in 21
 settled days, a fact we flag rather than celebrate: the sample is one
-solar-heavy August, and our own 11.5-year backtest says winter brings
-losing days. Strategy changes require a new
-pre-registered strategy id; old receipts stand. Stop conditions and the
-comparison bar are pre-registered in GOVERNANCE.md (the public extract of
-the operating constitution); strategy-vs-strategy claims must clear that
-bar (`scripts/compare_strategies.py` in this repository).
+solar-heavy August, and our own 11.5-year backtest says winter brings losing
+days. Strategy changes require a new pre-registered strategy id; old receipts
+stand. Stop conditions and the comparison bar are pre-registered in
+GOVERNANCE.md (the public extract of the operating constitution);
+strategy-vs-strategy claims must clear that bar
+(`scripts/compare_strategies.py` in this repository).
+
+**Final price-data gaps.** These are days whose prices are missing or
+incomplete in a market's `prices.json` and which the operator has ruled
+closed. Their receipts stay unsettled: they are not settled from another
+source, not declared missed afterwards, and not removed. Storing prices for
+such a day would need a new ruling, made before the data. A test fails when a
+day more than 15 days behind the market's newest stored day has missing hours
+and unsettled receipts and is not in this list. By then no tick asks for the
+day any more. The test can be late, never early: ticks stop asking for a partly
+stored day sooner than that, and while a feed is stalled the count stands still.
+
+- DE 2026-11-21: Talea stored no hour for this day during its refetch window.
+  Two shadow receipts (climatology v1 and weekly v1, committed 2026-11-20)
+  stay unsettled; the primary has no receipt for it, which is a missed day.
+  Ruled a final gap on 2026-12-06. `scripts/verify_ledger.py` warns of a "HOLE
+  in the dataset of record" for both receipts; that warning is expected and
+  permanent.
 
 ## 4. What this ledger does NOT claim
 
@@ -329,9 +380,13 @@ What this means:
 - **What it does not touch:** the receipts, their timing, and the arithmetic of
   the booked formula. Every ledger row still re-derives exactly (section 2).
 - **Decision rules:** the pre-registered comparisons and promotion rules are
-  defined on the booked P&L. Whether an executable-dispatch metric joins or
-  replaces it is an open decision; it will be pre-registered before it is used
-  for any verdict.
+  decided on the booked P&L. Since 2026-12-27 a comparison that involves a
+  strategy version registered after that date's ratification must also hold on
+  the daily-reset executable P&L; that check can withhold a decision, never
+  cause one (GOVERNANCE.md, Amendment 2). It does not cover comparisons among
+  versions already registered in that market at the ratification, which include
+  every row of the table above; the same version added to another market later
+  would be covered there.
 - **Rounding of totals:** the executable totals that
   `scripts/feasibility_report.py --confirmatory-executable` prints add the
   unrounded daily values and round the sum once, to the cent. Its booked totals
