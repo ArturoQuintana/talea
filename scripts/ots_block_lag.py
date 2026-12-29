@@ -102,6 +102,12 @@ DISCLOSED_LATE = frozenset({
 
 # What a file that is missing, unreadable or malformed raises; caught while reading only.
 UNREADABLE = (OSError, ValueError, LookupError, TypeError, OverflowError, RecursionError)
+
+
+class Unmatched(LookupError):
+    """A manifest whose hash is of no beginning of receipts.jsonl; its text may be printed."""
+
+
 STUCK_DAYS = 8          # a proof with no block this many calendar days after its stamp is a finding
 BUDGET_S = 480          # for all the questions together; the daily job's step ends at 600
 ANSWER_S = 20           # for one answer, however slowly it comes
@@ -246,7 +252,9 @@ def read_market(market_dir: Path, slug: str, proofs: dict[str, list[int]]) -> Ma
     covers: list[tuple[int, int]] = []          # (lines covered, earliest height)
     for manifest in sorted((market_dir / "ots").glob("*.txt")):
         text = manifest.read_text()
-        lines = 0 if "sha256(receipts.jsonl)=absent\n" in text else prefixes[manifest_receipts_hash(text)]
+        lines = 0 if "sha256(receipts.jsonl)=absent\n" in text else prefixes.get(manifest_receipts_hash(text))
+        if lines is None:
+            raise Unmatched(f"{manifest.name} does not match receipts.jsonl")
         if lines and (heights := proofs.get(f"{manifest.name}.ots")):
             covers.append((lines, heights[0]))
     earliest: dict[int, int] = {}
@@ -441,7 +449,7 @@ def main(argv: list[str] | None = None, *, explorer: Explorer | None = None,
             if not why:
                 markets[slug] = read_market(DATA_DIR / slug, slug, proofs)
         except UNREADABLE as exc:
-            why = type(exc).__name__
+            why = str(exc) if isinstance(exc, Unmatched) else type(exc).__name__
         if why:
             print(f"[ots-lag] {slug}: NOT MEASURED: its receipts or its proofs are missing or cannot be read ({why})")
             not_measured.append(slug)

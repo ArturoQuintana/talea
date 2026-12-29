@@ -6,6 +6,7 @@ Real git, in throwaway repositories: a `main` with two markets' files, and a
 branch that does to them what a bad pull request would."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import os
 import shutil
@@ -627,7 +628,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
 """
-CHECKOUT = ["- uses: actions/checkout@v4", "  with:", "    fetch-depth: 0"]
+CHECKOUT = ["- uses: actions/checkout@v4", "  with:", "    fetch-depth: 0", "    persist-credentials: false"]
 GUARD = [
     "- name: Existing receipt and ledger lines are unchanged (pull requests)",
     "  if: github.event_name == 'pull_request'",
@@ -645,7 +646,8 @@ GUARD = [
     '--head "${{ github.event.pull_request.head.sha }}"',
 ]
 SHA_EXPR = "${{ github.event.pull_request.head.sha }}"
-# Everything after the check, pinned too: the whole job is these seven steps.
+# Everything after the check, pinned too: the whole job is these steps.
+NO_NETWORK = "  shell: bash team/no_network.sh {0}"
 REST = [
     ["- uses: astral-sh/setup-uv@v5"],
     ["- name: The public markets and their sources are exactly the reserved allowlist",
@@ -657,12 +659,15 @@ REST = [
      "  run: |",
      "    python3 -I -S team/private_content_check.py --repo . --canary"],
     ["- run: uv sync --locked"],
-    ["- run: uv run pytest -q --cov --cov-report=term-missing --cov-fail-under=98 -m \"not heavy\""],
-    ["- name: The slow tests, without coverage",
+    ["- name: The launcher that takes the network away is the reviewed one",
+     f'  run: sha256sum --check --strict <<< "{hashlib.sha256((ROOT / "team" / "no_network.sh").read_bytes()).hexdigest()}  '
+     'team/no_network.sh"'] if is_private_repo() else [],
+    ["- run: uv run pytest -q --cov --cov-report=term-missing --cov-fail-under=98 -m \"not heavy\"", NO_NETWORK],
+    ["- name: The slow tests, without coverage", NO_NETWORK,
      "  run: uv run pytest -q -m heavy"],
     ["- name: Re-derive every ledger from raw prices + receipts",
      "  run: uv run python scripts/verify_ledger.py --all"],
-    ["- name: The public README's command passes in the tree the mirror gets",
+    ["- name: The public README's command passes in the tree the mirror gets", NO_NETWORK,
      "  run: |",
      '    test -f PRIVATE-REPO || { echo "PRIVATE-REPO is missing from this checkout: '
      'private-only tests would skip instead of fail"; exit 1; }',
@@ -722,8 +727,8 @@ def _ci_problems(text: str) -> list[str]:
         problems.append("the append-only step is missing or duplicated")
     if steps[2:] != REST:
         problems.append("after the check the job must be exactly: the installer, the "
-                        "publication allowlist, the private-content check, the locked install, the suite with its coverage "
-                        "gate, the slow tests, the ledger re-derivation, and the public README's command in the "
+                        "publication allowlist, the private-content check, the locked install, the launcher's sha256, "
+                        "the suite with its coverage gate, the slow tests, the ledger re-derivation, and the public README's command in the "
                         "mirror's tree; in that order, "
                         "nothing added, dropped or reworded")
     syncs = [l.strip() for l in lines if "uv sync" in l]
@@ -752,6 +757,12 @@ def _step_before_guard(step: str):
     return lambda t: t.replace(marker, step + marker)
 
 
+def _hash_step(text: str) -> str:
+    start = text.index("      - name: The launcher that takes")
+    return text[start:text.index("\n", text.index("sha256sum", start)) + 1]
+
+
+SHELL_LINE = "        shell: bash team/no_network.sh {0}\n"
 LAST = SHA_EXPR + '"\n'
 WEAKENINGS = {
     "the command prefixed with echo":
@@ -843,6 +854,19 @@ WEAKENINGS = {
         lambda t: "\n".join(l for l in t.splitlines() if "test -f PRIVATE-REPO" not in l) + "\n",
     "the marker allowed into the mirror's tree":
         lambda t: "\n".join(l for l in t.splitlines() if 'test ! -e "$tree/PRIVATE-REPO"' not in l) + "\n",
+    **{f"{step}: {how}": lambda t, a=anchor, b=new: t.replace(a + SHELL_LINE, a + b)
+       for step, anchor in (("the suite", ' -m "not heavy"\n'), ("the slow tests", "slow tests, without coverage\n"),
+                            ("the README's command", "in the tree the mirror gets\n"))
+       for how, new in (("the network back", ""), ("a plain shell", "        shell: bash\n"),
+                        ("the launcher without its script", SHELL_LINE.replace(" {0}", "")),
+                        ("a condition", SHELL_LINE + "        if: github.event_name == 'push'\n"),
+                        ("a failure ignored", SHELL_LINE + "        continue-on-error: true\n"))},
+    "the launcher's sha256 not compared":
+        lambda t: t.replace(_hash_step(t), ""),
+    "the launcher's sha256 compared after the suite":
+        lambda t: t.replace(_hash_step(t), "") + _hash_step(t),
+    "the job's token left in git's settings":
+        lambda t: t.replace("          persist-credentials: false\n", ""),
     "a step added at the end":
         lambda t: t + "      - run: echo done\n",
 }

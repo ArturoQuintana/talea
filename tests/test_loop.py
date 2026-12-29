@@ -486,7 +486,7 @@ def test_cmd_tick_silent_market_skips_heartbeat_email_git_ots(monkeypatch):
     monkeypatch.setattr(cli, "tick", lambda **kw: {
         "market": kw["market"].slug, "date": "2026-08-22", "target": "2026-08-23",
         "settled": [], "committed": [], "skipped": []})
-    for name in ("ots_stamp", "git_backup", "heartbeat", "email_digest"):
+    for name in ("ots_stamp", "git_backup", "heartbeat", "email_digest", "check_pushed"):
         monkeypatch.setattr(cli, name, lambda *a, n=name, **k: calls.append(n))
     rc = cli.cmd_tick("de")
     assert rc == 0
@@ -496,7 +496,7 @@ def test_cmd_tick_silent_market_skips_heartbeat_email_git_ots(monkeypatch):
         "date": "2026-08-22", "target": "2026-08-23", "settled": [],
         "committed": [], "skipped": [], "primary_receipt_stands": True})
     cli.cmd_tick()
-    assert set(calls) == {"ots_stamp", "git_backup", "heartbeat", "email_digest"}
+    assert set(calls) == {"ots_stamp", "git_backup", "heartbeat", "email_digest", "check_pushed"}
 
 
 def test_cmd_tick_unknown_market_errors(monkeypatch):

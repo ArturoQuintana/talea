@@ -34,11 +34,11 @@ TICK = ROOT / "scripts" / "server_tick.sh"
 # ---- the trust anchor: MIRROR_BASE ----
 
 def _anchor_block() -> str:
-    """The pre-tick pull and the anchor, verbatim from scripts/server_tick.sh."""
+    """The pre-tick sync and the anchor, verbatim from scripts/server_tick.sh."""
     text = TICK.read_text()
-    m = re.search(r"^git pull --ff-only.*?^export MIRROR_BASE\n", text, re.M | re.S)
-    assert m, "server_tick.sh lost its pull or its MIRROR_BASE"
-    return m.group(0)
+    m = re.search(r"^\. scripts/git_sync\.sh\n.*?^export MIRROR_BASE\n", text, re.M | re.S)
+    assert m, "server_tick.sh lost its sync or its MIRROR_BASE"
+    return m.group(0).replace(". scripts/git_sync.sh", f". '{ROOT}/scripts/git_sync.sh'", 1)
 
 
 def _base_after(server: Path) -> tuple[str, str]:
@@ -73,7 +73,7 @@ def test_with_no_origin_main_the_base_is_empty_and_the_journal_says_the_gate_can
 def test_the_base_is_taken_before_any_tick_and_reaches_the_publisher():
     text = "\n".join(l for l in TICK.read_text().splitlines() if not l.lstrip().startswith("#"))
     anchor = text.index("MIRROR_BASE=\"$(git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}')\"")
-    assert text.index("git pull --ff-only") < anchor < text.index("export MIRROR_BASE")
+    assert text.index("sync_main talea") < anchor < text.index("export MIRROR_BASE")
     assert text.index("export MIRROR_BASE") < text.index("python -m talea tick")
     assert text.index("export MIRROR_BASE") < text.index("scripts/publish_mirror.sh")
 

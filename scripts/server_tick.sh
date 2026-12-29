@@ -6,21 +6,9 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.local/bin:$PATH"
-# ff-only first; if local history has DIVERGED (an earlier push was rejected
-# while ERCOT/JP Actions pushed to main), rebase our unpushed Data commits onto
-# origin rather than staying stuck forever (incident 2026-11-03..09: a bare
-# --ff-only failed every tick for 6 days; ES/DE/GB never reached origin and
-# ERCOT never reached the mirror). The paths are no longer disjoint (the weekly run
-# also commits the ots/ proofs of ERCOT and JP), so the rebase is not conflict-free
-# by construction; no case is known where both change one file. On a conflict the
-# rebase is aborted and the tick continues on local state.
-# Never a force-push; published history is never rewritten. Deliberately NOT
-# --autostash: on a dirty tree it can exit 0 with conflict markers left in a
-# data file (which `git add Data` would then commit) — a dirty tree makes the
-# rebase refuse instead, and git_backup retries once the tick has committed.
-git pull --ff-only \
-  || git pull --rebase \
-  || { git rebase --abort 2>/dev/null; echo "[talea] pre-tick pull failed (continuing on local state)"; }
+# GitHub's main first, with a time limit and a rebase if the histories diverged (scripts/git_sync.sh).
+. scripts/git_sync.sh
+sync_main talea || echo "[talea] pre-tick pull failed (continuing on local state)"
 # The trust anchor for the mirror's private-content gate (register D-37): main
 # as this tick fetched it, taken BEFORE any tick commits. scripts/publish_mirror.sh
 # judges the tree it builds against it. Without it the gate cannot judge: in

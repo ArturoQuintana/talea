@@ -1,14 +1,17 @@
-"""CLI: `python -m talea tick` (the daily pass) / `status` (ledger summary)."""
+"""CLI: `python -m talea tick` (the daily pass) / `status` (ledger summary) /
+`pushed` (is this tick's data on GitHub? the ES tick starts it last)."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import signal
 import smtplib
 import ssl
 import statistics
 import subprocess
 import sys
+import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -544,6 +547,94 @@ def git_backup(label: str) -> None:
                f"push) {p.stderr.strip()[:200]}")
 
 
+PUSHED_LIMIT_S = 120        # every wait for the check, counted from before its start
+PUSHED_END_S = 5            # the last of these seconds, for ending what is left
+PUSHED_GIT_LIMIT_S = 45     # all the git calls of the check together
+
+
+def data_on_github() -> tuple[str, str]:
+    """Is this tick's Data/ shown to be on GitHub's main (register T-59)? "yes",
+    "no" or "not known", and why. git_backup() only prints a failure, and says
+    "up to date" when `git add` failed or an older commit still waits. Asked of
+    GitHub itself; moves no ref (MIRROR_BASE stays what it was). The commit
+    judged is the one captured first: if HEAD moves meanwhile (the weekly run
+    rebasing), the answer is "not known", never a "yes"."""
+    end = time.monotonic() + PUSHED_GIT_LIMIT_S
+
+    def git(*args: str, ok: tuple[int, ...] = (0,)):
+        left = end - time.monotonic()
+        if left <= 0:                   # before the start: run() would start it first
+            raise RuntimeError("no time left for git")
+        r = subprocess.run(["git", "--no-optional-locks", "-C", str(REPO), *args], capture_output=True,
+                           text=True, timeout=left)
+        if r.returncode not in ok:
+            raise RuntimeError(f"git {args[0]}: exit {r.returncode}")
+        return r
+
+    def on_main() -> str:
+        if git("symbolic-ref", "HEAD").stdout.strip() != "refs/heads/main":
+            raise RuntimeError("HEAD is not on main")
+        for state in ("rebase-merge", "rebase-apply"):
+            if (REPO / git("rev-parse", "--git-path", state).stdout.strip()).exists():
+                raise RuntimeError("a rebase is under way")
+        return git("rev-parse", "--verify", "refs/heads/main^{commit}").stdout.strip()
+
+    try:
+        mine = on_main()
+        if git("status", "--porcelain", "--untracked-files=all", "--", "Data").stdout:
+            return "no", "Data/ is not all committed"
+        git("fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "--refmap=", "origin", "refs/heads/main")
+        waits = git("diff", "--quiet", "--no-ext-diff", f"FETCH_HEAD...{mine}", "--", "Data", ok=(0, 1)).returncode
+        if on_main() != mine:
+            raise RuntimeError("main moved during the check")
+        return ("no", "a commit with data waits") if waits else ("yes", "")
+    except RuntimeError as exc:         # the fixed words above
+        return "not known", str(exc)
+    except Exception as exc:            # noqa: BLE001 — no git, no answer in time: not known
+        return "not known", type(exc).__name__
+
+
+def cmd_pushed(*, _smtp=smtplib.SMTP) -> int:
+    """Exit 0: the data is on GitHub, silence. 3: it is not, or that is not
+    known, and one email was tried."""
+    said, why = data_on_github()
+    if said == "yes":
+        print("[esios-paper] push check: this tick's data is on GitHub's main")
+        return 0
+    print(f"[esios-paper] push check: {said} ({why})")
+    email_alert("ALERT — Talea: this tick's data is not shown to be on GitHub",
+                ("The server holds data that GitHub's main does not have." if said == "no" else
+                 "The server could not find out whether its data is on GitHub's main.")
+                + "\nWhat waits goes with the next tick that commits new data, if the cause is gone.\n"
+                "Tell talea-po; type nothing on the server without a sheet.\n", _smtp=_smtp)
+    return 3
+
+
+def check_pushed() -> None:
+    """Run `pushed` as a child with one limit, in a group of its own, so that
+    nothing it started outlives this call: killing git leaves its ssh behind.
+    No pipe (a survivor would hold it open). Never raises, never changes the
+    tick's exit code."""
+    end = time.monotonic() + PUSHED_LIMIT_S
+    try:
+        sys.stdout.flush()              # the journal keeps the order
+        child = subprocess.Popen([sys.executable, "-u", "-m", "talea", "pushed"], cwd=REPO, start_new_session=True)
+        try:
+            code = child.wait(timeout=max(0, end - PUSHED_END_S - time.monotonic()))
+            if code not in (0, 3):
+                print(f"[esios-paper] push check: the check itself failed (exit {code})")
+        except subprocess.TimeoutExpired:
+            print(f"[esios-paper] push check: stopped after {PUSHED_LIMIT_S - PUSHED_END_S} s; perhaps no email was sent")
+        finally:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except OSError:
+                pass                    # the group is gone already
+            child.wait(timeout=max(0, end - time.monotonic()))
+    except Exception as exc:            # noqa: BLE001 — best effort, like git_backup
+        print(f"[esios-paper] push check: not run, or not ended ({type(exc).__name__})")
+
+
 def _print_summary(s: dict, tag: str) -> None:
     if s.get("fetch_error"):
         print(f"[{tag}] FETCH-ERROR {s['fetch_error']}")
@@ -562,7 +653,8 @@ def _print_summary(s: dict, tag: str) -> None:
 
 def cmd_tick(market_slug: str | None = None) -> int:
     """ES (default): full pass — settle/commit + OTS + git push + heartbeat +
-    email. A non-ES market runs a SILENT pass: settle/commit into its own
+    email, then the check that the push arrived (after the lock is released: it
+    may wait for GitHub). A non-ES market runs a SILENT pass: settle/commit into its own
     Data/<slug>/ and print, but NO heartbeat/email/OTS and NO separate git
     push — its files ride the ES tick's git_backup (server_tick.sh runs the
     silent markets first). Keeps the ES heartbeat/digest ES-only."""
@@ -601,6 +693,7 @@ def cmd_tick(market_slug: str | None = None) -> int:
     except WriterLockError as exc:
         print(f"[esios-paper] {exc}")
         return 3
+    check_pushed()
     print(f"[esios-paper] tick done {json.dumps({k: v if isinstance(v, (str, bool)) else bool(v) for k, v in s.items()})}")
     return 0
 
@@ -679,8 +772,10 @@ def main() -> int:
         return cmd_markets()
     if cmd == "alert":
         return cmd_alert(args[1:])
+    if cmd == "pushed":
+        return cmd_pushed()
     print(f"unknown command {cmd!r}; use: tick [--market <slug>] | status | "
-          "markets [--driver <d>|--public] | alert --subject <text> --body-file <path>")
+          "markets [--driver <d>|--public] | pushed | alert --subject <text> --body-file <path>")
     return 2
 
 

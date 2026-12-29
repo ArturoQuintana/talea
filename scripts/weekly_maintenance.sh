@@ -7,15 +7,10 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.local/bin:$PATH"
-# Same pre-run pull as server_tick.sh: ff-only first; if the clone has DIVERGED
-# (an earlier push never landed while ERCOT/JP Actions pushed to main), rebase
-# our unpushed Data commits onto origin instead of silently staying stuck — the
-# old `git pull --ff-only || true` hid six days of that (incident 2026-11-03..09).
-# On any conflict the rebase is aborted and the run continues on local state.
-# No --autostash (see server_tick.sh): a dirty tree must make the rebase refuse.
-git pull --ff-only \
-  || git pull --rebase \
-  || { git rebase --abort 2>/dev/null; echo "[weekly] pre-run pull failed (continuing on local state)"; }
+# GitHub's main first, as server_tick.sh does (scripts/git_sync.sh). The old
+# `git pull --ff-only || true` hid six days of a diverged clone (incident 2026-11-03..09).
+. scripts/git_sync.sh
+sync_main weekly || echo "[weekly] pre-run pull failed (continuing on local state)"
 
 PYTHONPATH=tools/esios-fetcher uv run --no-dev python -m esios_fetcher \
   || echo "[weekly] token-route refresh FAILED"
@@ -64,11 +59,18 @@ fi
 # and JP), so the rebase is not conflict-free by construction; no case is known
 # where both change one file. A conflict aborts the rebase and leaves local state
 # intact. Never a force-push.
+said="PUSH-FAILED"
 for attempt in 1 2 3; do
-  git pull --rebase && git push && exit 0
-  git rebase --abort 2>/dev/null   # no-op unless a conflict left one half-applied
-  echo "[weekly] sync+push failed (attempt $attempt/3)"
+  if sync_main weekly; then      # a fresh fetch at each try: it says whether an earlier push arrived
+    # the branch, not HEAD: while a tick beside this run rebases, HEAD stands at GitHub's own commit
+    git merge-base --is-ancestor refs/heads/main refs/remotes/origin/main && { echo "[weekly] GitHub's main has every commit"; exit 0; }
+    said="PUSH-FAILED"
+    "${NET[@]}" git push; got=$?
+    [ "$got" -ne 0 ] || exit 0
+    ! no_answer weekly "$got" || said="NOT KNOWN whether the push arrived"
+  fi
+  echo "[weekly] $said (attempt $attempt/3)"
   sleep "${WEEKLY_PUSH_RETRY_SLEEP:-5}"
 done
-echo "[weekly] PUSH-FAILED after 3 attempts (commits stay local; the next tick's git_backup retries)"
+echo "[weekly] $said after 3 attempts (once its cause is gone, what still waits goes with the next tick that commits new data, or next Sunday's run)"
 exit 1

@@ -123,16 +123,16 @@ def test_without_the_programs_the_tests_that_need_them_fail_and_none_is_skipped(
 # it was given (and only reads), then comes the list (and only the list copies).
 DIVIDER = "# ---- the list ----"
 
-# THE GUARD FOR THE TWO SCRIPTS THAT PUBLISH IS THEIR BYTES. Each is pinned whole,
+# THE GUARD FOR THE THREE SCRIPTS THAT PUBLISH IS THEIR BYTES. Each is pinned whole,
 # comments included, by sha256. An earlier version of this file tried to keep
 # the part of mirror_tree.sh that judges the folder read-only with a list of
 # forbidden words (rsync, cp, mkdir, `>` …), and a list of words loses to the
 # next thing nobody thought of: the folder's variable reassigned after the
 # check, an `eval`, a sourced file, a comment line that cuts a continued
 # command short. So nothing is read for that purpose any more: one changed
-# byte in either script and the test below fails and names the file.
+# byte in any of them and the test below fails and names the file.
 # IF THE CHANGE IS INTENDED: update that file's line here, in the same pull
-# request, and say in the pull request what changed and why. Both are reserved
+# request, and say in the pull request what changed and why. All are reserved
 # files: they decide what leaves the private repository, and where it is
 # written.
 # What this is NOT: a judgement of the change. It only makes a change
@@ -141,7 +141,9 @@ PINNED_SCRIPTS = {
     "scripts/mirror_tree.sh": "9464b4828bebe8fb62d8b36180d6b0a2913423a5251646448dab4860b4f97963",
     # (a comment line between the two, so that two pull requests changing one
     # line each can be merged by git)
-    "scripts/publish_mirror.sh": "78d855ef64e33276d22e53f6f4173f12ec774b3e96e074eabeb709946db4e94b",
+    "scripts/publish_mirror.sh": "ba46e191f98cc7f31ad9e8b9632e124212bc45169e6e7894090d4f31477cef60",
+    # (the publisher's hold: as reserved as the two)
+    "scripts/publish_hold.py": "67c986d44833891d11084aa9a59c1bf4ac7f0ddc28707489692bef727555dab1",
 }
 
 # THE READABLE STATEMENT of what is below the divider, comments and blank lines
@@ -205,9 +207,9 @@ def _guard_and_list() -> tuple[str, str]:
 
 
 @pytest.mark.parametrize("script", sorted(PINNED_SCRIPTS))
-def test_the_two_scripts_that_publish_are_exactly_as_pinned(script):
+def test_the_scripts_that_publish_are_exactly_as_pinned(script):
     """The whole file, every byte, comments included. This is the guard for
-    both scripts; see PINNED_SCRIPTS for why nothing less is."""
+    the three scripts; see PINNED_SCRIPTS for why nothing less is."""
     now = hashlib.sha256((ROOT / script).read_bytes()).hexdigest()
     assert now == PINNED_SCRIPTS[script], (
         f"{script} changed: it is now sha256 {now}. It is a reserved file (it decides what "
@@ -516,7 +518,8 @@ def staged(tmp_path):
         (repo / name).write_text(f"the checkout's {name}\n")
     (repo / "scripts").mkdir()
     shutil.copy(TREE, repo / "scripts" / "mirror_tree.sh")
-    shutil.copy(ROOT / "scripts" / "publish_mirror.sh", repo / "scripts" / "publish_mirror.sh")
+    for name in ("publish_mirror.sh", "publish_hold.py"):
+        shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
     other = home / "other-checkout"            # a second checkout of the private repository
     (other / "Data" / "it").mkdir(parents=True)
     (other / "PRIVATE-REPO").write_text("x\n")
@@ -546,7 +549,13 @@ def staged(tmp_path):
     lookup_bin.mkdir()
     stand_ins.mkdir()
     alerts.mkdir()
+    # The publisher's hold is the real script, run by this Python (HOLD_BREAKS:
+    # the command of it that fails), and is not "started" either.
     (lookup_bin / "uv").write_text(f'''#!/bin/sh
+case "$*" in *" scripts/publish_hold.py "*)
+  case " $* " in *" ${{HOLD_BREAKS:-no such command}} "*) exit 1;; esac
+  shift 3; exec "{sys.executable}" "$@";;
+esac
 case "$*" in *"-m talea alert"*)
   n=$(ls "{alerts}" | wc -l | tr -d ' '); n=$(printf '%03d' $((n / 2)))
   printf '%s\\n' "$*" "sent from $(pwd -P)" > "{alerts}/$n.args"; cat > "{alerts}/$n.body"
@@ -575,11 +584,12 @@ esac
     # `timeout` too: it records how it was asked, then runs the command, unless
     # the test says the time ran out (exit 124, as GNU timeout): for the
     # private-content check with TIMEOUT_FIRES, for the publication allowlist's
-    # check with ALLOWLIST_TIMEOUT_FIRES.
+    # check with ALLOWLIST_TIMEOUT_FIRES, for git's fetch or push with NET_FIRES.
     (lookup_bin / "timeout").write_text(f'''#!/bin/sh
 echo "timeout $1 $2 $3" >> "{started}"
 case "$*" in
   *publication_allowlist.py*) [ -z "${{ALLOWLIST_TIMEOUT_FIRES:-}}" ] || exit 124;;
+  *" git "*) case "$*" in *" ${{NET_FIRES:-neither}} "*) exit 124;; esac;;
   *) [ -z "${{TIMEOUT_FIRES:-}}" ] || exit 124;;
 esac
 shift 3; exec "$@"
@@ -663,7 +673,9 @@ exec "{real_rsync}" "$@"
                            cwd=started_in, text=True, capture_output=True, timeout=120,
                            env=publish_env(mirror, during_the_build, also_set, without))
         r.started = started.read_text().splitlines() if started.exists() else []
-        r.untouched = _snapshot(home) == before
+        now = _snapshot(home)
+        own = lambda k: ".talea-publish" in k or k.endswith(".git/FETCH_HEAD")    # the hold; what git fetched
+        r.untouched = {k: v for k, v in before.items() if not own(k)} == {k: v for k, v in now.items() if not own(k)}
         r.git = _git_ran(trace)
         r.received = _received_since(tmp_path, received)
         r.pushes = _hold_the_pushes(r.stdout, r.received, r.git, reached_the_build=bool(r.started))
@@ -992,7 +1004,10 @@ def _repository(folder: Path, origin: Path | None = None) -> None:
 
 
 def _a_mirror(staged) -> tuple[Path, Path]:
-    """A made-up mirror checkout with one commit, pushed to a bare origin beside it."""
+    """A made-up mirror checkout with one commit, pushed to a bare origin beside it. The
+    private checkout has a commit too: without one the publisher checks nothing."""
+    if not (staged.repo / ".git").exists():
+        _repository(staged.repo)
     mirror, origin = staged.home / "the-mirror", staged.home / "the-mirror-origin.git"
     mirror.mkdir()
     (mirror / "README.md").write_text("the public mirror\n")
@@ -1007,6 +1022,12 @@ def _own_state(mirror: Path) -> tuple[str, bytes, str]:
                                         env={"PATH": os.environ["PATH"], "HOME": str(mirror), "GIT_CONFIG_NOSYSTEM": "1",
                                              "GIT_CONFIG_GLOBAL": os.devnull}).stdout
     return read("rev-list", "--all"), (mirror / ".git" / "index").read_bytes(), read("for-each-ref")
+
+
+def _files(mirror: Path) -> dict:
+    """The mirror folder, its git folder included, except git's note of its last fetch:
+    GitHub's main is fetched before the build."""
+    return {k: v for k, v in _snapshot(mirror).items() if k != ".git/FETCH_HEAD"}
 
 
 # git and rsync: missing in the private repository is a failure (see `_need`).
@@ -1103,7 +1124,7 @@ def test_the_gate_judges_a_fresh_build_against_the_ticks_base_and_then_publishes
     assert r.returncode == 0 and "[mirror] published [es]" in r.stdout, r.stdout + r.stderr
     line = _check_line(r)
     tree = re.fullmatch(r"uv run --no-project python -I -S team/private_content_check\.py "
-                        r"--repo \. --tree (\S+) --base (b{40})", line)
+                        r"--repo \. --tree (\S+) --base (b{40}) --published (\S+) ([0-9a-f]{40})", line)
     assert tree and not tree.group(1).startswith(str(staged.home)), line     # a new folder, not the mirror
     assert "timeout -k 30 600" in r.started
     assert "[mirror] private-content check passed in " in r.stdout and "(mode enforce" in r.stdout
@@ -1141,11 +1162,16 @@ FAILS = [  # (what the stand-ins are told, what the reason must say)
 def test_enforcing_any_fail_publishes_nothing_leaves_the_mirror_folder_alone_and_emails_fixed_words(
         staged, told, reason):
     mirror, origin = _a_mirror(staged)
-    before, folder = _own_state(mirror), _snapshot(mirror)
+    before, folder = _own_state(mirror), _files(mirror)
     r = staged.publish(mirror, also_set={"GATE_SAYS": CHECK_SAYS, **told})
+    assert _own_state(mirror) == before and _files(mirror) == folder
+    if "MIRROR_BASE" in told:                      # nothing was checked: not a refusal (test_publish_hold.py)
+        _not_published(staged, r, f"{reason} (a hand run, or a tick script without the gate); nothing was checked, "
+                                  "and nothing is held")
+        assert not [l for l in r.started if "private_content_check.py" in l]
+        return
     assert r.returncode == 1, r.stdout + r.stderr
     assert "published [" not in r.stdout and f"REFUSED by the private-content gate: {reason}" in r.stdout
-    assert _own_state(mirror) == before and _snapshot(mirror) == folder
     assert _git(origin, "rev-list", "--count", "main").strip() == "1"
     args, body = _alert(staged)
     assert "--subject talea mirror NOT published: the private-content gate refused --body-file /dev/stdin" in args
@@ -1153,11 +1179,8 @@ def test_enforcing_any_fail_publishes_nothing_leaves_the_mirror_folder_alone_and
     assert f"Reason: the private-content gate refused: {reason}" in body
     assert "journalctl -u esios-tick" in body and "would have refused" not in body
     _fixed_words(body)
-    if "MIRROR_BASE" in told:
-        assert not [l for l in r.started if "private_content_check.py" in l]
-    else:
-        tree = Path(next(l for l in r.started if "render_dashboard.py --site" in l).split()[-1])
-        assert tree.name == "tree" and not tree.parent.exists(), "the refused build is still on the disk"
+    tree = Path(next(l for l in r.started if "render_dashboard.py --site" in l).split()[-1])
+    assert tree.name == "tree" and not tree.parent.exists(), "the refused build is still on the disk"
     if "GATE_EXIT" in told:
         assert told.get("GATE_SAYS", "bar 3 (line 7)") in r.stdout      # the check's own lines: the journal only
 
@@ -1171,18 +1194,17 @@ def test_a_mode_in_the_environment_changes_nothing(staged):
 
 
 @needs_git_and_rsync
-@pytest.mark.parametrize("told, urgent", [({"GATE_EXIT": "1", "GATE_SAYS": CHECK_SAYS}, True), ({"GATE_EXIT": "2"}, True),
-                                          ({"TIMEOUT_FIRES": "1"}, True), ({"MIRROR_BASE": ""}, True), ({"RSYNC_SYNC_EXIT": "23"}, False)])
-def test_a_refusals_email_says_what_is_urgent_and_no_other_email_does(staged, told, urgent):
-    """The operator reads the email, not INFRA.md, and the next run may publish
-    what this one refused (register T-66). So does the tick after one that had no
-    base: its own base holds what was never checked."""
+@pytest.mark.parametrize("told, held", [({"GATE_EXIT": "1", "GATE_SAYS": CHECK_SAYS}, True), ({"GATE_EXIT": "2"}, True),
+                                        ({"TIMEOUT_FIRES": "1"}, True), ({"MIRROR_BASE": ""}, False), ({"RSYNC_SYNC_EXIT": "23"}, False)])
+def test_a_refusals_email_says_that_the_publisher_holds_and_no_other_email_does(staged, told, held):
+    """The operator reads the email, not INFRA.md. A hold (test_publish_hold.py) keeps every later
+    tick from publishing, so nothing is urgent; an email with no hold id says nothing of the kind."""
     mirror, _ = _a_mirror(staged)
     staged.publish(mirror, also_set=told)
     _, body = _alert(staged)
-    assert body.startswith("The public mirror was NOT published")
-    assert (".\nURGENT: the next run may publish the same content. To stop it, archive the public mirror on GitHub before then. "
-            "The steps are in INFRA.md under AFTER A REFUSAL.\n" in body) == urgent == ("URGENT" in body)
+    assert body.startswith("The public mirror was NOT published") and "URGENT" not in body
+    assert (re.search(r"\.\nHOLD [0-9a-f]{16}: nothing is published until a reviewed change names this id\. Nothing is urgent\. "
+                      r"The steps are in INFRA\.md under AFTER A REFUSAL\.\n", body) is not None) == held == ("HOLD" in body)
     assert body.splitlines()[1].startswith("Reason: ")
     assert "\nAFTER A REFUSAL (the email" in private_file("INFRA.md").read_text()
 
@@ -1251,19 +1273,33 @@ def test_the_sync_never_goes_into_a_folder_the_builder_must_never_write_into(sta
     """MIRROR_DIR names the private checkout, a folder inside it, another
     checkout of the private repository, or home, and that folder is a git
     repository of its own (so the questions about the repository all answer
-    "yes"). The sync would delete everything there that the public tree does
-    not have. The builder's own judgement of the folder is asked about the
-    real destination before the sync: it refuses, nothing is synced, staged or
-    deleted, every file under home is as it was, and the operator is told."""
+    "yes"). The fetch would write there, and the sync would delete everything
+    that the public tree does not have. The builder's own judgement of the
+    folder is asked about the real destination before both: it refuses, nothing
+    is fetched, built or deleted, every file under home is as it was, and the operator is told."""
     _in_mode(staged, enforce)
     target = Path(folder.format(repo=staged.repo, home=staged.home))
-    _repository(target)
+    _repository(target, staged.top / "a-remote.git")
     r = staged.publish(target)
     assert r.untouched, "something under home changed:\n" + r.stdout + r.stderr
-    assert any(l.startswith("render at ") for l in r.started), "the tree was not built: this test proved nothing"
+    assert r.started == [] and "fetch" not in [n for _, n, _, _ in r.git], "a fetch writes into the folder"
+    assert not (target / ".git" / "FETCH_HEAD").exists()
     assert f"refusing to build into '{target.resolve()}': " in r.stderr and why in r.stderr, r.stderr
+    _not_published(staged, r, "the mirror folder was replaced, or is one the builder must never write into (the "
+                              "journal says which); nothing was built")
+
+
+@needs_git_and_rsync
+@BOTH_MODES
+def test_a_folder_that_becomes_a_private_checkout_during_the_build_is_refused_before_the_sync(staged, enforce):
+    """It was judged before the fetch, and is judged again: nothing is deleted there."""
+    _in_mode(staged, enforce)
+    mirror, origin = _a_mirror(staged)
+    r = staged.publish(mirror, during_the_build=f"touch '{mirror}/PRIVATE-REPO'")
+    assert any(l.startswith("render at ") for l in r.started), "the tree was not built: this test proved nothing"
     _not_published(staged, r, "the mirror folder is one the builder must never write into (mirror_tree.sh exit 2; "
                               "its reason is in the journal); nothing was synced")
+    assert (mirror / "PRIVATE-REPO").exists() and _git(origin, "rev-list", "--count", "main").strip() == "1"
 
 
 @needs_git_and_rsync
@@ -1497,7 +1533,8 @@ def test_when_githubs_main_cannot_be_fetched_nothing_is_pushed(staged, enforce):
     _git(mirror, "remote", "set-url", "origin", str(staged.top / "no-such-origin.git"))
     head = _git(mirror, "rev-parse", "HEAD")
     r = staged.publish(mirror)
-    _not_published(staged, r, "GitHub's main could not be fetched (git exit 128); nothing was pushed")
+    _not_published(staged, r, "GitHub's main could not be fetched (exit 128; 124 or 137: not within 120 s); nothing was pushed")
+    assert not [l for l in r.started if "private_content_check.py" in l], "judged against nothing"
     assert _git(mirror, "rev-parse", "HEAD") == head
     assert _git(origin, "rev-list", "--count", "main").strip() == "1"
 
@@ -1578,7 +1615,7 @@ def test_a_push_that_reaches_github_and_then_fails_says_the_outcome_is_not_known
     mirror, origin = _a_mirror(staged)
     r = staged.publish(mirror, also_set={**told, "PATH": _a_git_whose_push_reaches_github_and_then_fails(staged)})
     assert _git(origin, "rev-list", "--count", "main").strip() == "2", "this test proved nothing: the push did not arrive"
-    _not_known(staged, r, "the push failed (git exit 128)", mode)
+    _not_known(staged, r, "the push failed (exit 128; 124 or 137: not within 120 s)", mode)
     again = staged.publish(mirror, also_set=told)
     assert again.returncode == 0, again.stdout + again.stderr
     assert "[mirror] up to date [es] (GitHub's main already holds the judged tree; nothing was pushed)" in again.stdout
@@ -1595,7 +1632,7 @@ def test_a_push_github_refuses_is_not_known_and_the_next_publish_adds_one_commit
     hook.chmod(0o755)
     first = _origin_main(origin)
     r = staged.publish(mirror, also_set=told)
-    _not_known(staged, r, "the push failed (git exit 1)", mode)
+    _not_known(staged, r, "the push failed (exit 1; 124 or 137: not within 120 s)", mode)
     assert _origin_main(origin) == first
     hook.unlink()
     again = staged.publish(mirror, also_set=told)
@@ -1679,17 +1716,18 @@ def _swap_for_a_folder(folder: Path) -> str:
 @needs_git_and_rsync
 def test_a_mirror_folder_replaced_by_a_link_before_its_judgement_is_refused(staged):
     mirror, origin = _a_mirror(staged)
-    before, folder = _snapshot(staged.repo), _snapshot(mirror)
+    before, folder = _snapshot(staged.repo), _files(mirror)
     r = staged.publish(mirror, during_the_build=_swap_for_a_link(mirror, staged.repo))
     _not_published(staged, r, "the mirror folder was moved or replaced before it was judged; nothing was synced")
     assert _snapshot(staged.repo) == before, "the private checkout changed"
-    assert _snapshot(Path(f"{mirror}.moved")) == folder
+    assert _files(Path(f"{mirror}.moved")) == folder
     assert _git(origin, "rev-list", "--count", "main").strip() == "1"
 
 
 @needs_git_and_rsync
+@pytest.mark.parametrize("when", ["before the fetch", "before the sync"])
 @pytest.mark.parametrize("by", ["a link to the private checkout", "another folder"])
-def test_a_mirror_folder_replaced_during_its_judgement_is_refused(staged, by):
+def test_a_mirror_folder_replaced_during_its_judgement_is_refused(staged, by, when):
     """Codex, round 2: the folder judged was found by its path, and rsync found
     it by its path again. Here the judgement passes and then the folder is
     renamed away and a link to the private checkout, or another folder, put at
@@ -1700,14 +1738,21 @@ def test_a_mirror_folder_replaced_during_its_judgement_is_refused(staged, by):
     (scripts / "mirror_tree.sh").rename(scripts / "the_real_mirror_tree.sh")
     (scripts / "mirror_tree.sh").write_text(
         '#!/usr/bin/env bash\nbash "$(dirname "$0")/the_real_mirror_tree.sh" "$@"; s=$?\n'
-        f'if [ "$1" = --judge-only ]; then '
+        f'if [ "$1" != --judge-only ]; then touch "{staged.top}/built"; '
+        f'elif [ "{when}" = "before the fetch" ] || [ -e "{staged.top}/built" ]; then '
         f'{_swap_for_a_link(mirror, staged.repo) if by.startswith("a link") else _swap_for_a_folder(mirror)}; fi\nexit $s\n')
-    before, folder, resolved = _snapshot(staged.repo), _snapshot(mirror), mirror.resolve()
+    before, folder, resolved = _snapshot(staged.repo), _files(mirror), mirror.resolve()
     r = staged.publish(mirror)
     assert f"[mirror] '{resolved}' may be built into" in r.stderr, "the judgement did not pass: this test proved nothing"
-    _not_published(staged, r, "the mirror folder was moved or replaced while it was judged; nothing was synced")
+    if when == "before the sync":
+        _not_published(staged, r, "the mirror folder was moved or replaced while it was judged; nothing was synced")
+    else:
+        assert "is no longer the folder the publisher is in" in r.stdout
+        _not_published(staged, r, "the mirror folder was replaced, or is one the builder must never write into (the "
+                                  "journal says which); nothing was built")
+        assert r.started == [] and "fetch" not in [n for _, n, _, _ in r.git]
     assert _snapshot(staged.repo) == before, "the private checkout changed"
-    assert _snapshot(Path(f"{mirror}.moved")) == folder
+    assert _files(Path(f"{mirror}.moved")) == folder
     assert _git(origin, "rev-list", "--count", "main").strip() == "1"
 
 
@@ -1800,20 +1845,17 @@ BEFORE_THE_BUILD = {  # a failure before anything is built: (how, the reason)
 def test_a_publish_that_cannot_build_is_not_published_and_says_so(staged, which, enforce):
     _in_mode(staged, enforce)
     mirror, origin = _a_mirror(staged)
-    state, folder = _own_state(mirror), _snapshot(mirror)
+    state, folder = _own_state(mirror), _files(mirror)
     how, reason = BEFORE_THE_BUILD[which]
     r = staged.publish(mirror, also_set=how(staged))
     _not_published(staged, r, reason)
-    assert _own_state(mirror) == state and _snapshot(mirror) == folder
+    assert _own_state(mirror) == state and _files(mirror) == folder
     assert not [l for l in r.started if "private_content_check.py" in l]
 
 
 AFTER_A_WOULD_REFUSE = {  # observe mode: the gate would have refused, then this goes wrong
     "the sync fails": (lambda staged, mirror: {"RSYNC_SYNC_EXIT": "23"},
                        "the built tree could not be put into the mirror folder (rsync exit 23)"),
-    "the fetch fails": (lambda staged, mirror: (
-        _git(mirror, "remote", "set-url", "origin", str(staged.top / "no-such-origin.git")), {})[1],
-                        "GitHub's main could not be fetched (git exit 128); nothing was pushed"),
     "the second asking fails": (lambda staged, mirror: {
         "DURING_THE_BUILD": f"git -C '{mirror}' config core.worktree '{staged.repo}'"},
         "the mirror folder is no longer its own git repository (the journal says which question failed); nothing was synced"),
@@ -1915,32 +1957,38 @@ def test_a_signal_during_the_sync_publishes_nothing_and_emails(staged, enforce):
     assert _git(origin, "rev-list", "--count", "main").strip() == "1"
 
 
-def test_the_mode_is_in_the_script_and_the_order_is_build_gate_ask_judge_sync_stage_compare_fetch_commit_push():
+def test_the_mode_is_in_the_script_and_the_order_is_hold_fetch_build_gate_ask_judge_sync_stage_compare_commit_push():
     raw = (ROOT / "scripts" / "publish_mirror.sh").read_text()
     code = _code(raw)
     assert re.findall(r"^GATE_MODE=.*$", code, re.M) == ["GATE_MODE=enforce"]
     assert "${GATE_MODE:-" not in code and "GATE_MODE=\"$" not in code      # never from the environment
     order = [code.index(s) for s in (
         "trap stopped TERM INT HUP",
+        '&& exec 9>>"$HOLD_DIR/lock" && hold lock',
+        "hold look . ",
+        'cd -P -- "$MIRROR" && mirror_is_its_own_repository . && bash "$REPO/scripts/mirror_tree.sh" --judge-only "$MIRROR"',
+        '{ in_the_judged_folder || ',
+        '"${NET[@]}" git fetch -q --no-auto-maintenance --refmap= "$REMOTE" refs/heads/main',
         "export TALEA_RENDER_EPOCH",
         'SLUGS="$(bash scripts/mirror_tree.sh "$TREE")"',
+        "hold set ",
         "team/private_content_check.py",
-        'cd -P -- "$MIRROR"',
-        "mirror_is_its_own_repository . \\",
-        'bash "$REPO/scripts/mirror_tree.sh" --judge-only "$MIRROR"',
+        "hold lift || fail",
+        'cd -P -- "$MIRROR" 2>/dev/null || fail',
+        "mirror_is_its_own_repository . \\\n",
+        'bash "$REPO/scripts/mirror_tree.sh" --judge-only "$MIRROR"; JUDGED=$?',
         "the mirror folder was moved or replaced while it was judged",
         'rsync -a --checksum --delete --exclude=/.git "$TREE/" ./',
         "git add -A",
         "staged_is_the_judged_tree \\",
         'JUDGED_TREE="$(git write-tree)"',
-        'git fetch -q "$REMOTE" refs/heads/main',
         'git commit-tree "$JUDGED_TREE" -p "$BASE"',
-        'git -c push.followTags=false push -q --no-follow-tags "$REMOTE" "$NEW_COMMIT:refs/heads/main"',
+        '"${NET[@]}" git -c push.followTags=false push -q --no-follow-tags "$REMOTE" "$NEW_COMMIT:refs/heads/main"',
         'echo "[mirror] published [$SLUGS]"',
     )]
     assert order == sorted(order), order
     # after entering the judged folder, nothing goes through its path again
-    after = code[code.index('cd -P -- "$MIRROR"'):]
+    after = code[code.index('cd -P -- "$MIRROR" 2>/dev/null || fail'):]
     assert code.index('in_the_judged_folder() { [ ! -L "$MIRROR" ] && [ . -ef "$MIRROR" ]; }') < code.index(after)
     assert [l for l in after.splitlines() if "$MIRROR" in l and "echo" not in l] == [
         'cd -P -- "$MIRROR" 2>/dev/null || fail "the mirror folder could not be entered; nothing was synced"',
@@ -1953,7 +2001,7 @@ def test_the_mode_is_in_the_script_and_the_order_is_build_gate_ask_judge_sync_st
     assert not re.search(r"\bgit (?:-C \S+ )?commit\b(?!-tree)", code)
     # the trap is dropped right after the push has succeeded (Sonnet, round 3), and,
     # for an up-to-date publish, after the branch is set (and in `fail` and `not_known`)
-    assert '|| not_known "the push failed (git exit $PUSHED)"\n  trap - TERM INT HUP' in code
+    assert '|| not_known "the push failed (exit $PUSHED; 124 or 137: not within 120 s)"\n  trap - TERM INT HUP' in code
     assert [m.start() for m in re.finditer(r"^trap - TERM INT HUP$", code, re.M)] == [code.index("\ntrap - TERM INT HUP\n") + 1]
     assert code.index("\ntrap - TERM INT HUP\n") > code.index('push -q --no-follow-tags "$REMOTE"')
     # the emails' words come from this script, never from the check, the base or a folder

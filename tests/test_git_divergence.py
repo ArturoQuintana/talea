@@ -111,11 +111,21 @@ PULL_SCRIPTS = ("server_tick.sh", "weekly_maintenance.sh")
 
 
 def _pull_block(script: str) -> str:
-    """The pre-run pull command(s) from scripts/<script>, verbatim."""
+    """The pre-run sync from scripts/<script>, verbatim, with the real scripts/git_sync.sh."""
     text = (ROOT / "scripts" / script).read_text()
-    m = re.search(r"^git pull --ff-only.*?(?<!\\)\n", text, re.M | re.S)
-    assert m, f"{script} lost its pre-run pull"
-    return m.group(0)
+    m = re.search(r"^\. scripts/git_sync\.sh\n(sync_main .*\n)", text, re.M)
+    assert m, f"{script} lost its pre-run sync"
+    return _SYNC + m.group(1)
+
+
+_SYNC = f". '{ROOT}/scripts/git_sync.sh'\n"
+
+
+def _sync(server: Path, script: str = "server_tick.sh", limit: str = "", **env) -> subprocess.CompletedProcess:
+    """The script's own sync in `server`, with another limit or environment if a test needs one."""
+    block = _pull_block(script).replace(_SYNC, _SYNC + limit)
+    return subprocess.run(["bash", "-c", "set -uo pipefail\n" + block], cwd=server, capture_output=True,
+                          text=True, timeout=60, env={**os.environ, **env})
 
 
 @pytest.mark.parametrize("script", PULL_SCRIPTS)
@@ -259,15 +269,15 @@ def test_the_weekly_run_starts_the_client_only_for_proofs_with_no_bitcoin_block(
 def _weekly_push_block() -> str:
     """The closing sync+push loop of scripts/weekly_maintenance.sh, verbatim."""
     text = (ROOT / "scripts" / "weekly_maintenance.sh").read_text()
-    m = re.search(r"^for attempt in .*?^exit 1\n", text, re.M | re.S)
+    m = re.search(r"^said=.*?^exit 1\n", text, re.M | re.S)
     assert m, "weekly_maintenance.sh lost its sync+push retry loop"
-    return m.group(0)
+    return _SYNC + m.group(0)
 
 
-def _run_weekly_push(server: Path) -> subprocess.CompletedProcess:
+def _run_weekly_push(server: Path, **env) -> subprocess.CompletedProcess:
     return subprocess.run(["bash", "-c", "set -uo pipefail\n" + _weekly_push_block()],
-                          cwd=server, capture_output=True, text=True,
-                          env={**os.environ, "WEEKLY_PUSH_RETRY_SLEEP": "0"})
+                          cwd=server, capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "WEEKLY_PUSH_RETRY_SLEEP": "0", **env})
 
 
 def test_weekly_push_recovers_when_origin_moved_during_the_run(tmp_path):
@@ -316,11 +326,216 @@ def test_weekly_push_fails_loudly_and_cleanly_on_conflict(tmp_path):
     assert _git(server, "rev-list", "--count", "origin/main..HEAD") == "1"
 
 
+# ---- the time limit on the network part (register T-68) ----
+# Nothing else ends a run that hangs: the server's units have no limit of their own.
+
+def _path_with(tmp_path: Path, **tools: str) -> str:
+    """A PATH with these stand-ins first. `$REAL` is the real git, `$*` what it was asked."""
+    bin_ = tmp_path / "stand-ins"
+    bin_.mkdir()
+    for name, text in tools.items():
+        (bin_ / name).write_text(f'#!/bin/bash\nREAL="{shutil.which("git")}"\n{text}\n')
+        (bin_ / name).chmod(0o755)
+    return f"{bin_}:{os.environ['PATH']}"
+
+
+def _state(repo: Path) -> tuple:
+    return (_git(repo, "for-each-ref"), _git(repo, "rev-parse", "HEAD"), _git(repo, "status", "--porcelain"),
+            sorted(p.name for p in (repo / ".git").rglob("*.lock")))
+
+
+HANGS = {"a fetch that ends when told to": ('exec sleep 60', " in 120 s (exit 124)"),
+         "a fetch that must be killed": ('trap "" TERM; while :; do sleep 0.1; done', ": git was killed, by the limit or from outside (exit 137)")}
+
+
+@pytest.mark.parametrize("script", PULL_SCRIPTS)
+@pytest.mark.parametrize("how", sorted(HANGS))
+def test_a_sync_without_an_answer_ends_and_the_run_goes_on_with_the_local_state(tmp_path, script, how):
+    origin, server, _ = _diverged(tmp_path)
+    before = _state(server)
+    hang, code = HANGS[how]
+    path = _path_with(tmp_path, git=f'case " $* " in *" fetch "*) {hang};; esac\nexec "$REAL" "$@"')
+    r = _sync(server, script, limit="NET=(timeout -k 1 1)\n", PATH=path)
+    assert r.returncode == 0 and f"no answer from GitHub{code}" in r.stdout, r.stdout + r.stderr
+    assert "pull failed (continuing on local state)" in r.stdout
+    assert _state(server) == before, "a stopped fetch left something behind"
+    r = _sync(server, script)                              # GitHub answers again
+    assert r.stdout.count("pull failed") == 0 and _git(server, "rev-parse", "HEAD") == _git(origin, "rev-parse", "main")
+
+
+def test_a_fetch_stopped_when_it_had_just_arrived_is_no_answer_and_leaves_nothing(tmp_path):
+    """Its ref is written and its exit code says stopped: nothing is merged, and the ref is gone."""
+    _, server, _ = _diverged(tmp_path)
+    before = _state(server)
+    path = _path_with(tmp_path, git='"$REAL" "$@"; s=$?\ncase " $* " in *" fetch "*) exit 124;; esac\nexit $s')
+    assert "no answer from GitHub in 120 s (exit 124)" in _sync(server, PATH=path).stdout
+    assert _state(server) == before and not (server / ".git" / "FETCH_HEAD").exists()
+
+
+def test_a_ref_that_cannot_be_moved_is_said_and_nothing_is_merged(tmp_path):
+    """What a fetch killed at the wrong moment leaves: a lock nobody holds. No lock is removed here."""
+    origin, server, _ = _diverged(tmp_path)
+    lock = server / ".git" / "refs" / "remotes" / "origin" / "main.lock"
+    lock.write_text("")
+    before = _state(server)
+    r = _sync(server)
+    assert "GitHub's main was fetched, but origin/main cannot be moved (git's words are above)" in r.stdout
+    assert "main.lock" in r.stderr and "pre-tick pull failed (continuing on local state)" in r.stdout
+    assert _state(server) == before
+    lock.unlink()
+    assert _sync(server).stdout.count("failed") == 0
+    assert _git(server, "rev-parse", "origin/main", "HEAD").split() == [_git(origin, "rev-parse", "main")] * 2
+
+
+def test_a_clone_that_is_only_behind_takes_in_main_beside_an_edited_file(tmp_path):
+    """A fast-forward leaves an edited file alone when nothing incoming touches it; a rebase refuses."""
+    origin, server, _ = _diverged(tmp_path)
+    _write(server, "Data/es/receipts.jsonl", "es-1\nnot committed\n")
+    r = _sync(server)
+    assert "failed" not in r.stdout, r.stdout + r.stderr
+    assert _git(server, "rev-parse", "HEAD") == _git(origin, "rev-parse", "main")
+    assert (server / "Data/es/receipts.jsonl").read_text() == "es-1\nnot committed\n"
+
+
+def test_a_lock_on_a_ref_that_need_not_move_stops_nothing(tmp_path):
+    """As with `git pull`: with nothing new on GitHub, the server's waiting commit still goes out."""
+    origin, server, _ = _diverged(tmp_path)
+    _git(server, "pull", "-q", "--ff-only")
+    (server / ".git" / "refs" / "remotes" / "origin" / "main.lock").write_text("")
+    r = _sync(server)
+    assert "failed" not in r.stdout and "cannot be moved" not in r.stdout, r.stdout + r.stderr
+    _write(server, "Data/es/receipts.jsonl", "es-1\nes-2\n")
+    _git(server, "commit", "-qam", "data: weekly maintenance")
+    _run_weekly_push(server)
+    assert _git(origin, "rev-parse", "main") == _git(server, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("why", ["no timeout", "no repository there"])
+def test_a_sync_that_fails_at_once_is_not_called_a_missing_answer(tmp_path, why):
+    origin, server, _ = _diverged(tmp_path)
+    before = _state(server)
+    if why == "no timeout":
+        r = _sync(server, limit="NET=(no-such-timeout -k 10 120)\n")
+        assert "GitHub was not asked: timeout or git is missing (exit 127)" in r.stdout
+    else:
+        origin.rename(origin.with_name("gone"))
+        r = _sync(server)
+        assert "does not appear to be a git repository" in r.stderr and "[talea] pre-tick" in r.stdout
+        assert "not asked" not in r.stdout
+    assert "no answer" not in r.stdout and "pre-tick pull failed (continuing on local state)" in r.stdout
+    assert _state(server) == before
+
+
+def test_what_is_taken_in_is_what_this_run_fetched_not_the_shared_fetch_head(tmp_path):
+    """The weekly run works in the same clone, and its fetch can rewrite FETCH_HEAD at any moment."""
+    origin, server, _ = _diverged(tmp_path)
+    old = _git(server, "rev-parse", "HEAD")
+    path = _path_with(tmp_path, git='"$REAL" "$@"; s=$?\ncase " $* " in *" fetch "*) '
+                                    f'echo "{old}" > .git/FETCH_HEAD;; esac\nexit $s')
+    _sync(server, PATH=path)
+    assert _git(server, "rev-parse", "HEAD") == _git(origin, "rev-parse", "main") != old
+    assert _git(server, "for-each-ref", "refs/sync") == "", "this run's own ref is gone again"
+    assert (server / ".git" / "FETCH_HEAD").read_text() == f"{old}\n", "and it left FETCH_HEAD to the others"
+
+
+def test_the_sync_never_works_off_the_main_branch(tmp_path):
+    """As `git pull` did: a clone on another branch, or on none, stays as it is."""
+    _, server, _ = _diverged(tmp_path)
+    for args in (("-b", "other"), ("--detach",)):
+        _git(server, "checkout", "-q", *args)
+        head = _git(server, "rev-parse", "HEAD")
+        assert "pre-tick pull failed (continuing on local state)" in _sync(server).stdout
+        assert _git(server, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("arrived", [True, False])
+def test_a_push_without_an_answer_is_not_known_and_a_fresh_fetch_decides(tmp_path, arrived):
+    """The first push is stopped by the limit, before or after GitHub took it. The next try asks
+    GitHub first: the commit is there once, in both cases."""
+    origin, server, _ = _diverged(tmp_path)
+    _write(server, "Data/es/receipts.jsonl", "es-1\nes-2\n")
+    _git(server, "commit", "-qam", "data: weekly maintenance")
+    once = tmp_path / "once"
+    path = _path_with(tmp_path, git=f'case " $* " in *" push "*) if [ ! -e "{once}" ]; then touch "{once}"; '
+                                    f'{chr(34) + "$REAL" + chr(34) + " " + chr(34) + "$@" + chr(34) + ";" if arrived else ""}'
+                                    ' exit 124; fi;; esac\nexec "$REAL" "$@"')
+    r = _run_weekly_push(server, PATH=path)
+    assert r.returncode == 0 and "[weekly] no answer from GitHub in 120 s (exit 124)" in r.stdout, r.stdout + r.stderr
+    assert "[weekly] NOT KNOWN whether the push arrived (attempt 1/3)" in r.stdout and "PUSH-FAILED" not in r.stdout
+    assert _git(origin, "rev-list", "--count", "main") == "3" and _git(server, "status", "--porcelain") == ""
+    assert _git(origin, "rev-parse", "main") == _git(server, "rev-parse", "HEAD")
+
+
+NOT_KNOWN = "[weekly] NOT KNOWN whether the push arrived after 3 attempts"
+FAILED = "[weekly] PUSH-FAILED after 3 attempts"
+
+
+def test_a_push_that_arrived_is_not_called_failed_when_later_ones_would_be_refused(tmp_path):
+    """The first push arrives and is stopped before it can say so. The fresh fetch brings the commit
+    back: that is the answer, and nothing is pushed again (here GitHub would refuse it)."""
+    origin, server, _ = _diverged(tmp_path)
+    _write(server, "Data/es/receipts.jsonl", "es-1\nes-2\n")
+    _git(server, "commit", "-qam", "data: weekly maintenance")
+    pushes = tmp_path / "pushes"
+    path = _path_with(tmp_path, git=f'case " $* " in *" push "*) echo x >> "{pushes}"; '
+                                    f'[ "$(wc -l < "{pushes}")" -eq 1 ] || exit 1; "$REAL" "$@"; exit 124;; esac\n'
+                                    'exec "$REAL" "$@"')
+    r = _run_weekly_push(server, PATH=path)
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "[weekly] GitHub's main has every commit", r.stdout + r.stderr
+    assert pushes.read_text() == "x\n" and "PUSH-FAILED" not in r.stdout
+    assert _git(origin, "rev-parse", "main") == _git(server, "rev-parse", "HEAD")
+
+
+def test_a_head_that_a_rebase_beside_it_moved_says_nothing_about_the_weekly_commit(tmp_path):
+    """The services share the clone. While a tick rebases, HEAD stands detached at GitHub's commit and
+    main still holds the commit that nobody pushed."""
+    origin, server, _ = _diverged(tmp_path)
+    _write(server, "Data/es/receipts.jsonl", "es-1\nes-2\n")
+    _git(server, "commit", "-qam", "data: weekly maintenance")
+    path = _path_with(tmp_path, git='[ "$1" != merge-base ] || "$REAL" checkout -q --detach refs/remotes/origin/main\n'
+                                    'exec "$REAL" "$@"')
+    r = _run_weekly_push(server, PATH=path)
+    assert _git(origin, "rev-parse", "main") == _git(server, "rev-parse", "HEAD") != _git(server, "rev-parse", "main")
+    assert r.returncode == 1 and "has every commit" not in r.stdout, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("pushes, fetches, last", [
+    ("124 124 124", "0 0 0", NOT_KNOWN),
+    ("137", "0 124 124", NOT_KNOWN),                       # nobody could ask GitHub after it
+    ("124 1 1", "0 0 0", FAILED),                          # the fresh fetch says that it had not arrived
+    ("1 1 1", "0 0 0", FAILED),
+    ("127 127 127", "0 0 0", FAILED),                      # never started: nothing is open about it
+    ("", "124 124 124", FAILED)])                          # nothing was pushed at all
+def test_the_weekly_run_ends_with_what_is_known_of_its_last_push(tmp_path, pushes, fetches, last):
+    _, server, _ = _diverged(tmp_path)
+    _write(server, "Data/es/receipts.jsonl", "es-1\nes-2\n")
+    _git(server, "commit", "-qam", "data: weekly maintenance")
+    for name, codes in (("push", pushes), ("fetch", fetches)):
+        (tmp_path / name).write_text("".join(c + "\n" for c in codes.split()))
+    path = _path_with(tmp_path, git=f'for w in push fetch; do case " $* " in *" $w "*) '
+                                    f'f="{tmp_path}/$w"; code="$(head -1 "$f")"; sed 1d "$f" > "$f.new"; mv "$f.new" "$f"; '
+                                    '[ "$code" = 0 ] || exit "$code";; esac; done\nexec "$REAL" "$@"')
+    r = _run_weekly_push(server, PATH=path)
+    assert r.returncode == 1 and r.stdout.splitlines()[-1].startswith(last), r.stdout + r.stderr
+    assert (NOT_KNOWN in r.stdout, FAILED in r.stdout) == (last == NOT_KNOWN, last == FAILED)
+    assert _git(server, "for-each-ref", "refs/sync") == ""
+
+
+def test_every_network_call_of_the_two_scripts_has_the_one_limit():
+    sync = "\n".join(_code_lines(ROOT / "scripts" / "git_sync.sh"))
+    assert re.findall(r"^NET=\(.*?\)", sync, re.M) == ["NET=(timeout -k 10 120)"]
+    calls = [l.strip() for name in ("git_sync.sh", *PULL_SCRIPTS) for l in _code_lines(ROOT / "scripts" / name)
+             if re.search(r"\bgit (?:-\S+ )*(?:fetch|push|pull|clone|ls-remote|remote)\b", l)]
+    assert len(calls) == 2 and all(l.startswith('"${NET[@]}" git ') for l in calls), calls
+
+
 # ---- class guard: no private-repo writer script may sync without a fallback ----
 
 # publish_mirror.sh pushes the PUBLIC mirror checkout (~/ledger-mirror), which
 # has exactly one writer (the server) and so cannot diverge this way.
 SINGLE_WRITER_SCRIPTS = {"publish_mirror.sh"}
+# The one sync that the private repo's scripts share: its fallback is run by the tests above.
+SHARED_SYNC = "git_sync.sh"
 
 
 def _code_lines(path: Path) -> list[str]:
@@ -333,28 +548,26 @@ def test_no_server_script_syncs_the_private_repo_without_a_fallback():
     is rejected whenever another writer got there first. The resolver fixed
     server_tick.sh + git_backup but weekly_maintenance.sh — the third server-side
     writer — still had both. Any script under scripts/ that pulls or pushes the
-    private repo must carry the rebase fallback, so a future script cannot
-    reintroduce the bare form."""
+    private repo must do it through scripts/git_sync.sh, which has the rebase
+    fallback and the time limit, so a future script cannot reintroduce the bare form."""
     seen = set()
     for script in sorted((ROOT / "scripts").glob("*.sh")):
         if script.name in SINGLE_WRITER_SCRIPTS:
             continue
         code = "\n".join(_code_lines(script))
-        if "git pull" not in code and "git push" not in code:
-            continue
-        seen.add(script.name)
-        assert "git pull --ff-only || true" not in code, \
-            f"{script.name}: a swallowed --ff-only pull hides a diverged clone"
-        if "git pull --ff-only" in code:
-            assert "git pull --rebase" in _pull_block(script.name), \
-                f"{script.name}: --ff-only pull has no rebase fallback"
         assert "--autostash" not in code, (
             f"{script.name}: --autostash can exit 0 with conflict markers left in a "
             f"dirty data file — rebase without it and let a dirty tree refuse")
-        for line in code.splitlines():
+        assert "git pull" not in code, f"{script.name}: sync through scripts/git_sync.sh, not with a bare pull"
+        if script.name == SHARED_SYNC or ("sync_main" not in code and "git push" not in code):
+            continue
+        seen.add(script.name)
+        assert "\n. scripts/git_sync.sh\n" in code, f"{script.name}: the shared sync is not read"
+        lines = code.splitlines()
+        for i, line in enumerate(lines):
             if re.search(r"\bgit push\b", line):
-                assert "git pull --rebase" in line, (
-                    f"{script.name}: bare `git push` (no rebase-retry): {line.strip()}")
+                assert any("if sync_main " in l for l in lines[max(0, i - 3):i]), (
+                    f"{script.name}: bare `git push` (no sync right before it): {line.strip()}")
     assert seen == set(PULL_SCRIPTS), (
         f"private-repo sync scripts changed: {sorted(seen)} — add the new one to "
         f"PULL_SCRIPTS so the real-git recovery tests cover it")
@@ -415,7 +628,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 # between them.)
 PINNED = {
     # the one job `test`: the append-only check, the suite, the ledger re-derivation
-    "ci.yml": {"sha256": "0a750ba3ff2ff94d554b54640709620f8ce4d6ed78bfc191de205503f57f387c", "writes": None},
+    "ci.yml": {"sha256": "622b5ec8d07fdaf8a7b400443b08ace98a1fca95745b0046802ed3723edd7119", "writes": None},
     # WRITER: ERCOT's ladder; commits and pushes Data/ercot
     "ercot.yml": {"sha256": "4ed79486c40875623693cb32e76cf81e0afbe561979cc293ab34474f8d940ad6", "writes": "ercot"},
     # read-only: starts ercot.yml on the server's morning pushes when ERCOT's next receipt is missing

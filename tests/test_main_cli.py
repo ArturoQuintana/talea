@@ -315,6 +315,16 @@ def test_email_digest_returns_when_build_is_none(monkeypatch, tmp_path):
     cli.email_digest({"settled": [{"target": "t"}]}, _smtp=_boom)
 
 
+@pytest.mark.parametrize("error", [RuntimeError, KeyError, ZeroDivisionError])
+def test_an_error_of_any_kind_inside_the_digest_never_fails_the_tick(monkeypatch, capsys, error):
+    def build_digest():
+        raise error("a detail that a log must not hold")
+    monkeypatch.setattr(cli, "_env", lambda k: "configured")
+    monkeypatch.setattr(cli, "build_digest", build_digest)
+    cli.email_digest({"settled": [{"target": "t"}]}, _smtp=None)
+    assert capsys.readouterr().out == f"[esios-paper] digest email FAILED (non-fatal): {error.__name__}\n"
+
+
 def test_email_digest_trouble_prepends_fetch_error(monkeypatch, tmp_path):
     _seed(monkeypatch, tmp_path, ledger=[
         {"target": "2026-08-13", "strategy": loop.STRATEGY, "strategy_version": V,

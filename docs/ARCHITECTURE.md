@@ -144,7 +144,8 @@ library. See docs/market-plugin-refactor-plan.md.
     5. __main__ shell, in order (each best-effort, never fatal):
                 OTS stamp (manifest of receipts+ledger hashes) → git commit+
                 push Data/ → heartbeat (ping iff primary receipt stands;
-                /fail otherwise) → email digest (only on settle or trouble)
+                /fail otherwise) → email digest (only on settle or trouble) →
+                is Data/ on GitHub's main? (an email unless yes)
     6. server_tick.sh: render_dashboard → publish_mirror (allowlist → Pages)
 
 ## Data flow and formats

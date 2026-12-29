@@ -54,13 +54,14 @@ REPO="$(pwd -P)"
 # WOULD_REFUSE holds the gate's reason when, in observe mode, it would have
 # refused and the publish went on; the email that says how the publish ended
 # repeats it. STEP names what the publisher is doing, for a signal's email.
-# URGENT is what the operator must do at once: set by every refusal of the gate.
+# HOLD_ID is the hold that stands (below): every email then says what lifts it.
 WOULD_REFUSE=""
-URGENT=""
+HOLD_ID=""
+TELL=yes
 STEP="the start"
 send_alert() {   # $1: the subject; the body on stdin
   ( cd -- "$REPO" && uv run --no-dev python -m talea alert --subject "$1" --body-file /dev/stdin ) \
-    || echo "[mirror] the email could not be sent (see the line above); the journal is the only record"
+    || { echo "[mirror] the email could not be sent (see the line above); the journal is the only record"; return 1; }
 }
 common_lines() {
   echo "This changes nothing about the receipts."
@@ -71,12 +72,14 @@ common_lines() {
 fail() {   # $1: the reason (fixed words and integers); $2: the subject's end (default: the reason)
   trap - TERM INT HUP
   echo "[mirror] NOT published: $1"
+  [ "$TELL" = yes ] || { echo "[mirror] the hold $HOLD_ID was already told today: no email"; exit 1; }
   { echo "The public mirror was NOT published: nothing new was pushed to it by this publish."
     echo "Reason: $1."
-    [ -z "$URGENT" ] || echo "$URGENT"
+    case "$HOLD_ID" in "") ;; unreadable) echo "HOLD unreadable: nothing is published, and no reviewed change can release this one. Nothing is urgent. Ask talea-ops for a sheet: the operator looks at the file and removes it.";;
+      *) echo "HOLD $HOLD_ID: nothing is published until a reviewed change names this id. Nothing is urgent. The steps are in INFRA.md under AFTER A REFUSAL.";; esac
     [ -z "$WOULD_REFUSE" ] || echo "Before that, the private-content gate would have refused this publish (observe mode): $WOULD_REFUSE."
     common_lines
-  } | send_alert "talea mirror NOT published: ${2:-$1}"
+  } | send_alert "talea mirror NOT published: ${2:-$1}" && [ -n "$HOLD_ID" ] && hold told "$HOLD_ID"
   exit 1
 }
 # THE ONE ENDING WHOSE OUTCOME IS NOT KNOWN: the push did not succeed (it
@@ -115,8 +118,8 @@ unset $LOCAL_VARS GIT_NAMESPACE
 
 # THE MIRROR FOLDER, RESOLVED ONCE to the folder it is on disk (absolute, links
 # followed). That one value goes to the builder, to git's first questions and
-# to the judgement of the destination; the publisher then enters that folder
-# once, checks that it entered the folder that was judged, and does everything
+# to the judgement of the destination; the publisher then enters that folder,
+# checks that it entered the folder that was judged, and does everything
 # after (the sync, git) there, in "." (THE DESTINATION, below).
 MIRROR="$(cd -P -- "${MIRROR_DIR:-$HOME/ledger-mirror}" 2>/dev/null && pwd -P)"
 case "$MIRROR" in /?*) ;; *)
@@ -160,6 +163,49 @@ mirror_is_its_own_repository() {   # $1: the folder ($MIRROR, or "." once inside
 mirror_is_its_own_repository "$MIRROR" \
   || fail "the mirror folder is not its own git repository (the journal says which question failed); nothing was built"
 
+# ONE PUBLISHER AT A TIME, AND THE HOLD (register T-66; scripts/publish_hold.py).
+# Both live in one folder of the server user's home, whatever MIRROR_DIR says. The
+# lock is the kernel's, on fd 9, from here to the end: what this script starts
+# inherits it, so a push that outlives a killed publisher still keeps others out.
+# While a hold stands nothing is built, judged or published, in either mode.
+HOLD_DIR="$HOME/.talea-publish"
+hold() { ( cd -- "$REPO" && exec uv run --no-project python -I -S scripts/publish_hold.py "$HOLD_DIR" "$@" ); }
+STEP="the lock and the hold"
+mkdir -p -m 700 "$HOLD_DIR" && exec 9>>"$HOLD_DIR/lock" && hold lock \
+  || fail "another publish is running, or its lock could not be taken; nothing was built"
+HOLD_ID="$(hold look . "${MIRROR_BASE:-}")"; LOOK=$?
+case "$LOOK" in
+  0) ;;
+  3) echo "[mirror] the hold $HOLD_ID is released by a reviewed change; the check decides again"; HOLD_ID="";;
+  4|5) [ "$LOOK" = 4 ] || TELL=no
+       fail "a hold stands: a check before this one refused or did not end" "a hold stands";;
+  *) HOLD_ID=""; fail "whether a hold stands could not be read (exit $LOOK); nothing was built";;
+esac
+
+# GITHUB'S MAIN, FETCHED ONCE, BEFORE THE CHECK. What that commit holds is what counts
+# as already public, and it is the parent of what is pushed. Before the build, while the
+# folder is the one just asked about. The mirror's branch must track main on a remote: not
+# "." (git's name for this same repository, whose main is no published state). A fetch or
+# a push that hangs is stopped: TERM, KILL 10 s later. A fetch writes, so the
+# folder is entered and judged first, as before the sync (THE DESTINATION, below).
+STEP="fetching GitHub's main"
+in_the_judged_folder() { [ ! -L "$MIRROR" ] && [ . -ef "$MIRROR" ]; }   # the path is no link, and is this folder
+cd -P -- "$MIRROR" && mirror_is_its_own_repository . && bash "$REPO/scripts/mirror_tree.sh" --judge-only "$MIRROR" \
+  && { in_the_judged_folder || { echo "[mirror] $MIRROR is no longer the folder the publisher is in"; false; }; } \
+  || fail "the mirror folder was replaced, or is one the builder must never write into (the journal says which); nothing was built"
+NET=(timeout -k 10 120)
+BRANCH="$(git symbolic-ref -q --short HEAD)" || fail "the mirror folder is not on a branch; nothing was pushed"
+REMOTE="$(git config --get "branch.$BRANCH.remote")"; UPSTREAM="$(git config --get "branch.$BRANCH.merge")"
+[ -n "$REMOTE" ] && [ "$REMOTE" != . ] && [ "$UPSTREAM" = refs/heads/main ] \
+  || { echo "[mirror] the mirror's branch $BRANCH tracks '${UPSTREAM:-nothing}' on '${REMOTE:-nothing}'"
+       fail "the mirror's branch does not track main on GitHub; nothing was pushed"; }
+"${NET[@]}" git fetch -q --no-auto-maintenance --refmap= "$REMOTE" refs/heads/main; FETCHED=$?
+[ "$FETCHED" -eq 0 ] || fail "GitHub's main could not be fetched (exit $FETCHED; 124 or 137: not within 120 s); nothing was pushed"
+BASE="$(git rev-parse -q --verify 'FETCH_HEAD^{commit}')" && [ -n "$BASE" ] \
+  || fail "the fetch of GitHub's main gave no commit; nothing was pushed"
+cd -- "$REPO" || fail "the checkout could not be entered again; nothing was built"
+echo "[mirror] already public: what GitHub's main holds at $BASE"
+
 # THE GATE'S MODE (register D-37). `enforce`, the mode in force: only a pass
 # publishes. `observe`, the mode it ran in from 2026-11-20: the check runs on
 # every publish, its result and elapsed time go to the journal, the operator is
@@ -178,7 +224,6 @@ GATE_TIMEOUT=600          # seconds; GNU timeout, then KILL 30 s later
 gate_fails() {   # $1: the reason (fixed words and integers)
   if [ "$GATE_MODE" = enforce ]; then
     echo "[mirror] REFUSED by the private-content gate: $1"
-    URGENT="URGENT: the next run may publish the same content. To stop it, archive the public mirror on GitHub before then. The steps are in INFRA.md under AFTER A REFUSAL."
     fail "the private-content gate refused: $1" "the private-content gate refused"
   fi
   WOULD_REFUSE="$1"
@@ -199,7 +244,7 @@ gate_fails() {   # $1: the reason (fixed words and integers)
 # (rsync --delete, the mirror's .git excluded). So a stray file in the mirror
 # folder, a file the builder no longer makes, or a reader's .pytest_cache there,
 # is removed, never judged by its absence and never staged; and a refusal
-# before the sync leaves the mirror folder exactly as it was.
+# before the sync leaves the mirror folder's files as they were.
 # If the public markets cannot be resolved (its exit 3), or it refuses the folder
 # (its exit 2), it writes nothing and prints nothing: publish NOTHING rather than
 # wipe the mirror (fail-safe). Its own line, just above this one in the log, says why.
@@ -230,16 +275,23 @@ fi
 # timeout missing (127), any other exit, or no MIRROR_BASE, is a fail. The
 # tick is done with its receipts by then (the journal says whether its commit and
 # its push succeeded), so the gate can hold back a publish, never a receipt.
-# A REFUSAL HOLDS BACK ONE PUBLISH. The tick's commit is in the next tick's base,
-# so private prices refused in a public market's own prices.json can pass, and be
-# published, at the next tick (register T-66). What to do: INFRA.md, AFTER A REFUSAL.
+# A REFUSAL HOLDS UNTIL A PERSON RELEASES IT (T-66): the hold is set before the check
+# starts, and only a pass lifts it (in observe mode, which publishes anyway, any answer).
+# With no MIRROR_BASE nothing is checked and nothing held: the next tick tries again.
 STEP="the private-content check"
 if [ -z "${MIRROR_BASE:-}" ]; then
-  gate_fails "no MIRROR_BASE, the trust anchor (a hand run, or a tick script without the gate)"
+  NO_BASE="no MIRROR_BASE, the trust anchor (a hand run, or a tick script without the gate)"
+  [ "$GATE_MODE" != enforce ] || fail "$NO_BASE; nothing was checked, and nothing is held"
+  gate_fails "$NO_BASE"
 else
+  # Without the commit under judgement nobody could replay a refusal: then nothing is checked.
+  PRIVATE="$(git --git-dir=.git rev-parse --verify 'HEAD^{commit}')" \
+    && [[ "$PRIVATE" =~ ^[0-9a-f]{40}$ ]] \
+    && HOLD_ID="$(hold set "$MIRROR_BASE" "$PRIVATE" "$BASE" "$TALEA_RENDER_EPOCH")" && [ -n "$HOLD_ID" ] \
+    || { HOLD_ID=""; fail "the hold could not be written; nothing was checked"; }
   GATE_START="$(date +%s)"
   GATE_OUT="$(timeout -k 30 "$GATE_TIMEOUT" uv run --no-project python -I -S team/private_content_check.py \
-      --repo . --tree "$TREE" --base "$MIRROR_BASE" 2>&1)"
+      --repo . --tree "$TREE" --base "$MIRROR_BASE" --published "$MIRROR" "$BASE" 2>&1)"
   GATE=$?
   GATE_SECS=$(( $(date +%s) - GATE_START ))
   [ -z "$GATE_OUT" ] || printf '%s\n' "$GATE_OUT"
@@ -252,6 +304,8 @@ else
     127) gate_fails "the check could not be started: uv or timeout is missing (exit 127, after ${GATE_SECS} s)";;
     *) gate_fails "the check exited $GATE after ${GATE_SECS} s";;
   esac
+  hold lift || fail "the check passed, but the hold could not be lifted"
+  HOLD_ID=""
 fi
 
 # THE DESTINATION. The sync below deletes whatever in the mirror folder the
@@ -275,7 +329,6 @@ fi
 # or changes what is inside the folder after it, is not caught here. The gate
 # guards against accidental content, not against a hostile writer on the server.
 STEP="the destination check"
-in_the_judged_folder() { [ ! -L "$MIRROR" ] && [ . -ef "$MIRROR" ]; }   # the path is no link, and is this folder
 cd -P -- "$MIRROR" 2>/dev/null || fail "the mirror folder could not be entered; nothing was synced"
 in_the_judged_folder \
   || { echo "[mirror] the folder entered is not the folder at $MIRROR"; fail "the mirror folder was moved or replaced before it was judged; nothing was synced"; }
@@ -344,16 +397,11 @@ staged_is_the_judged_tree \
 # parent is GitHub's main as fetched now. Nothing else. A commit an earlier
 # publish left unpushed was not compared by THIS run, and is never pushed (it
 # stays in the mirror folder's reflog only). So:
-#   1. the mirror's branch must track main on GitHub (its upstream), on a
-#      remote: not "." (git's name for this same repository, whose main is
-#      no published state);
-#   2. the compared index is written as a tree (`git write-tree`: exactly the
+#   1. the compared index is written as a tree (`git write-tree`: exactly the
 #      entries compared, no hook, no filter);
-#   3. GitHub's main is fetched (into FETCH_HEAD); if that fails, nothing is
-#      pushed;
-#   4. if GitHub's main already holds that tree, it is up to date and nothing
+#   2. if GitHub's main already holds that tree, it is up to date and nothing
 #      is pushed; the branch is set to GitHub's main (local only: reset --soft);
-#   5. otherwise one commit of that tree is made on GitHub's main (`git
+#   3. otherwise one commit of that tree is made on GitHub's main (`git
 #      commit-tree`: no hook runs), the branch is set to it (local only), and
 #      THAT commit, by its id, is pushed to main. Never a force-push: if main
 #      moved since the fetch, GitHub refuses the push, and the next publish
@@ -363,19 +411,9 @@ staged_is_the_judged_tree \
 #      GitHub lacks; a tag's message was never judged. So the push is told
 #      `--no-follow-tags`, and the setting is turned off for that one command
 #      (`-c push.followTags=false`) as well.
-STEP="fetching GitHub's main"
-BRANCH="$(git symbolic-ref -q --short HEAD)" || fail "the mirror folder is not on a branch; nothing was pushed"
-REMOTE="$(git config --get "branch.$BRANCH.remote")"; UPSTREAM="$(git config --get "branch.$BRANCH.merge")"
-[ -n "$REMOTE" ] && [ "$REMOTE" != . ] && [ "$UPSTREAM" = refs/heads/main ] \
-  || { echo "[mirror] the mirror's branch $BRANCH tracks '${UPSTREAM:-nothing}' on '${REMOTE:-nothing}'"
-       fail "the mirror's branch does not track main on GitHub; nothing was pushed"; }
+STEP="the commit"
 JUDGED_TREE="$(git write-tree)"; WROTE=$?
 [ "$WROTE" -eq 0 ] && [ -n "$JUDGED_TREE" ] || fail "git could not write the compared index as a tree (git exit $WROTE); nothing was pushed"
-git fetch -q "$REMOTE" refs/heads/main; FETCHED=$?
-[ "$FETCHED" -eq 0 ] || fail "GitHub's main could not be fetched (git exit $FETCHED); nothing was pushed"
-BASE="$(git rev-parse -q --verify 'FETCH_HEAD^{commit}')" && [ -n "$BASE" ] \
-  || fail "the fetch of GitHub's main gave no commit; nothing was pushed"
-STEP="the commit"
 NEW_COMMIT=""
 if [ "$(git rev-parse -q --verify "$BASE^{tree}")" = "$JUDGED_TREE" ]; then
   git reset -q --soft "$BASE"; MOVED=$?
@@ -386,8 +424,8 @@ else
   git reset -q --soft "$NEW_COMMIT"; MOVED=$?
   [ "$MOVED" -eq 0 ] || fail "git could not set the mirror's branch to the new commit (git exit $MOVED); nothing was pushed"
   STEP="the push"
-  git -c push.followTags=false push -q --no-follow-tags "$REMOTE" "$NEW_COMMIT:refs/heads/main"; PUSHED=$?
-  [ "$PUSHED" -eq 0 ] || not_known "the push failed (git exit $PUSHED)"
+  "${NET[@]}" git -c push.followTags=false push -q --no-follow-tags "$REMOTE" "$NEW_COMMIT:refs/heads/main"; PUSHED=$?
+  [ "$PUSHED" -eq 0 ] || not_known "the push failed (exit $PUSHED; 124 or 137: not within 120 s)"
   trap - TERM INT HUP      # pushed: a signal from here on must not say "not known"
 fi
 trap - TERM INT HUP

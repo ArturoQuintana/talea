@@ -70,6 +70,16 @@ def test_block_heights_are_read_from_the_proof_bytes():
     assert lag.block_heights(_joined(odd, _block_item(100))) == [100], "what a pending attestation says is not checked"
 
 
+def test_four_branches_open_at_once_are_all_read():
+    """A fork inside a branch inside a fork, as an upgraded proof of several calendars has it."""
+    tree = _block_item(401)
+    for height in (302, 203, 104):
+        tree = b"\xff\xf1\x02ef" + tree + _block_item(height)
+    assert lag.block_heights(START + tree) == [104, 203, 302, 401]
+    with pytest.raises(lag.UNREADABLE):
+        lag.block_heights(START + tree[:-len(_block_item(104))])
+
+
 def test_two_fork_markers_in_a_row_are_no_sound_proof():
     """Codex's case: read as one more branch, both blocks would count."""
     with pytest.raises(lag.UNREADABLE):
@@ -618,6 +628,13 @@ def test_a_market_whose_files_cannot_be_used_is_named_and_the_others_go_on(four,
     assert "[ots-lag] de: NOT MEASURED: its receipts or its proofs are missing or cannot be read (" in out
     assert "secret" not in out and "in whole or in part: de.\n" in out and "de: 1 target days" not in out
     assert "gb: 1 target days" in out and ("LATE — NOT DISCLOSED" in out) == late_too
+
+
+@pytest.mark.parametrize("text", [f"sha256(receipts.jsonl)={'0' * 64}\n", "no hash of it\n"])
+def test_a_manifest_that_matches_no_receipts_is_told_by_its_file_name(four, capsys, text):
+    (four() / "de" / "ots" / "2026-10-10.txt").write_text(text)
+    assert _main() == 2
+    assert "cannot be read (2026-10-10.txt does not match receipts.jsonl)\n" in capsys.readouterr().out
 
 
 BAD_PROOFS = {"its own proof": ("2026-10-10.txt.ots", None), "a young one without a manifest": ("2026-10-11.txt.ots", None),

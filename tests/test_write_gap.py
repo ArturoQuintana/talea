@@ -125,7 +125,7 @@ def _a_pass(monkeypatch, committed, gap=4_200_000):
         "market": "de", "date": "2026-11-16", "target": "2026-11-17", "settled": [],
         "committed": committed, "skipped": [], "primary_receipt_stands": True})
     calls = []
-    for name in ("ots_stamp", "git_backup", "heartbeat", "email_digest"):
+    for name in ("ots_stamp", "git_backup", "heartbeat", "email_digest", "check_pushed"):
         monkeypatch.setattr(cli, name, lambda *a, n=name, **k: calls.append(n))
     read = []
     def measure(p):
@@ -164,7 +164,7 @@ def test_a_failing_observation_never_stops_the_tick(monkeypatch, capsys):
     _, calls = _a_pass(monkeypatch, COMMITTED, gap=RecursionError("deep"))
     assert cli.cmd_tick() == 0
     assert "[esios-paper:es] write gap: not measured (RecursionError)" in capsys.readouterr().out
-    assert calls == ["ots_stamp", "git_backup", "heartbeat", "email_digest"]
+    assert calls == ["ots_stamp", "git_backup", "heartbeat", "email_digest", "check_pushed"]
     _, calls = _a_pass(monkeypatch, COMMITTED, gap=MemoryError())
     assert cli.cmd_tick("de") == 0 and calls == ["ots_stamp"]
     assert "[esios-paper:de] write gap: not measured (MemoryError)" in capsys.readouterr().out
